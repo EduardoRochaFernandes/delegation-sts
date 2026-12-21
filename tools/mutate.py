@@ -390,7 +390,7 @@ def run(targets: list[str], *, allow_dirty: bool) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run mutation tests.")
-    parser.add_argument("targets", nargs="*", default=list(MUTATIONS), choices=[*MUTATIONS, []])
+    parser.add_argument("targets", nargs="*", choices=list(MUTATIONS), default=None)
     parser.add_argument("--allow-dirty", action="store_true")
     args = parser.parse_args()
     return run(args.targets or list(MUTATIONS), allow_dirty=args.allow_dirty)
