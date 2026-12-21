@@ -1,5 +1,8 @@
 # Step gate. Run this before and after every change; nothing advances on red.
 #   .\check.ps1
+#
+# pyproject sets --timeout=120 for every pytest run, so a hung test fails the
+# gate and names itself instead of blocking it.
 $ErrorActionPreference = "Stop"
 $py = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
 $failed = @()

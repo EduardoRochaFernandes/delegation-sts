@@ -32,7 +32,10 @@ dev = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
-addopts = "-q --strict-markers"
+# A hung test is a failure, not a stall. Several runs on Windows have blocked
+# indefinitely in the threaded tests; without a default timeout that takes the
+# whole gate down and gives no clue which test it was.
+addopts = "-q --strict-markers --timeout=120 --timeout-method=thread"
 asyncio_default_fixture_loop_scope = "function"
 markers = [
     "negative: asserts the server correctly REJECTS something",
