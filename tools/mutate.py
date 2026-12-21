@@ -48,6 +48,11 @@ class Mutation:
     path: str
     old: str
     new: str
+    #: Why removing this check alone cannot change any outcome. Set only where
+    #: that has been demonstrated, never guessed: an equivalent mutant is a
+    #: redundant check, and a *wrongly* labelled one is an untested protection
+    #: hiding behind a comment.
+    equivalent: str = ""
 
 
 VERIFIER = "verifier/verify_chain.py"
@@ -349,6 +354,7 @@ def run(targets: list[str], *, allow_dirty: bool) -> int:
         return 2
 
     survivors: list[str] = []
+    equivalents: list[tuple[str, str]] = []
     total = 0
     with tempfile.TemporaryDirectory() as tmp:
         backup_dir = Path(tmp)
@@ -399,16 +405,29 @@ def run(targets: list[str], *, allow_dirty: bool) -> int:
                     source_path.write_text(original, encoding="utf-8")
                     continue
                 failed = sum(1 for line in proc.stdout.splitlines() if line.startswith("FAILED"))
-                status = f"{failed} killed" if failed else "SURVIVED"
+                if failed:
+                    status = f"{failed} killed"
+                elif mutation.equivalent:
+                    status = "equivalent (documented)"
+                else:
+                    status = "SURVIVED"
                 print(f"  {mutation.name:28} {status}", flush=True)
                 if not failed:
-                    survivors.append(f"{target}/{mutation.name}")
+                    if mutation.equivalent:
+                        equivalents.append((f"{target}/{mutation.name}", mutation.equivalent))
+                    else:
+                        survivors.append(f"{target}/{mutation.name}")
                 source_path.write_text(original, encoding="utf-8")
 
             for rel in touched:
                 shutil.copy2(backup_dir / Path(rel).name, ROOT / rel)
 
-    print(f"\n{total - len(survivors)}/{total} mutations killed")
+    killed = total - len(survivors) - len(equivalents)
+    print(f"\n{killed}/{total} mutations killed, {len(equivalents)} equivalent")
+    if equivalents:
+        print("\nEQUIVALENT - redundant checks, demonstrated not merely assumed:")
+        for name, reason in equivalents:
+            print(f"  - {name}\n      {reason}")
     if survivors:
         print("\nSURVIVORS - these protections have no test behind them:")
         for name in survivors:

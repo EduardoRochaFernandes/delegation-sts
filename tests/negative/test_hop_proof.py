@@ -21,6 +21,7 @@ from sts.app import create_app
 from sts.clients import ClientRegistry
 from sts.config import TOKEN_EXCHANGE_GRANT
 from sts.delegation import AssertionStore, link_hash
+from sts.keystore import KeyStore
 from sts.metadata import ACCESS_TOKEN_TYPE
 from sts.replay import JtiCache
 from sts.tokens import TokenStore
@@ -648,10 +649,15 @@ def test_an_assertion_from_a_deactivated_delegator_is_refused(proving_settings) 
             }
         }
     )
+    # The same keystore for both apps: a fresh one would not recognise the
+    # subject token at all, and the test would pass for the wrong reason. That is
+    # exactly what the first version of this test did.
+    keys = KeyStore(alg="ES256", retirement_grace_seconds=3600)
     tokens, assertions = TokenStore(), AssertionStore()
     http = TestClient(
         create_app(
             settings=proving_settings,
+            keystore=keys,
             registry=live,
             jti_cache=JtiCache(),
             token_store=tokens,
@@ -681,6 +687,7 @@ def test_an_assertion_from_a_deactivated_delegator_is_refused(proving_settings) 
     http2 = TestClient(
         create_app(
             settings=proving_settings,
+            keystore=keys,
             registry=deactivated,
             jti_cache=JtiCache(),
             token_store=tokens,
@@ -820,26 +827,51 @@ def test_a_multi_key_delegator_must_name_the_key_that_signed(proving_settings) -
     body["resource"] = RESOURCE
     subject = http.post("/token", data=body).json()["access_token"]
 
-    # Signed by `spare`, header names `agent`'s kid.
-    forged = spare.delegation_assertion(
+    # Signed by the FIRST registered key, header names the SECOND. A verifier
+    # that falls back to "the delegator's first key" when the named one is not
+    # found would accept this; only checking that the *named* key verifies
+    # refuses it.
+    forged = agent.delegation_assertion(
         proving_settings,
         to="frontend",
         subject="agent",
         scope="read",
-        header={"kid": agent.kid},
+        header={"kid": spare.kid},
     )
-    forged = forged.split(".")
-    # Keep the claims' iss as "agent" so the delegator check is satisfied.
     exchange = frontend.form(proving_settings, grant_type=TOKEN_EXCHANGE_GRANT)
     exchange.update(
         {
             "subject_token": subject,
             "subject_token_type": ACCESS_TOKEN_TYPE,
             "resource": SECOND_RESOURCE,
-            "delegation_assertion": ".".join(forged),
+            "delegation_assertion": forged,
         }
     )
 
     response = http.post("/token", data=exchange)
 
     assert response.status_code == 400
+
+
+def test_an_assertion_naming_an_unregistered_kid_is_refused(proving) -> None:
+    """Mutation killed: falling back to the delegator's first key when the named
+    key id is not found.
+
+    Signed with the delegator's genuine key, but the header names a key id that
+    is not registered. A fallback would verify it; requiring the *named* key does
+    not. The earlier version of this test named a key that *was* registered, so
+    the fallback branch was never reached at all.
+    """
+    subject = _obtain(proving, proving["agent"])
+    misnamed = proving["agent"].delegation_assertion(
+        proving["settings"],
+        to="frontend",
+        subject="agent",
+        scope="read",
+        header={"kid": "not-a-registered-key-id"},
+    )
+
+    response = _exchange(proving, proving["frontend"], subject, misnamed)
+
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid_request"
