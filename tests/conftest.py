@@ -25,6 +25,13 @@ TEST_GRACE_SECONDS = 3600
 #: Sentinel meaning "delete this claim" in an assertion override.
 OMIT = object()
 
+#: Assertions in tests are minted with a long (but still legal) lifetime. At 60
+#: seconds the suite was wall-clock sensitive: under the load of a mutation run
+#: an assertion minted at the start of a test could expire before it was used, so
+#: a test would fail -- or pass -- for a reason that had nothing to do with what
+#: it was testing. Mutation survivors moved between runs because of it. Anything
+#: testing expiry overrides this explicitly.
+
 #: Resource audiences the test server mints tokens for. Two, so exchange tests
 #: can send a token from one service to another.
 RESOURCE = "https://api.example.com/inventory"
@@ -86,7 +93,7 @@ class RegisteredClient:
         header: dict[str, Any] | None = None,
         key: ECKey | RSAKey | None = None,
         now: datetime | None = None,
-        lifetime_seconds: int = 60,
+        lifetime_seconds: int = 240,
     ) -> str:
         now = now or datetime.now(UTC)
         payload: dict[str, Any] = {
@@ -119,7 +126,7 @@ class RegisteredClient:
         header: dict[str, Any] | None = None,
         key: ECKey | RSAKey | None = None,
         now: datetime | None = None,
-        lifetime_seconds: int = 60,
+        lifetime_seconds: int = 240,
     ) -> str:
         """Sign a hop assertion as this client (the delegator).
 
