@@ -1,0 +1,244 @@
+"""Client registry.
+
+Clients register out of band: there is no dynamic registration (RFC 7591), so
+this file is trusted input and is validated strictly on load. In particular a
+registry entry may only carry **public** keys -- a private key in a registry file
+is a configuration error serious enough to refuse to start.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+from typing import Any
+
+from joserfc.jwk import KeySet
+
+from .config import SUPPORTED_SIGNING_ALGS
+from .keystore import PRIVATE_JWK_MEMBERS
+
+
+class ClientKind(StrEnum):
+    """What sort of non-human identity this is.
+
+    Carried so later phases can apply different delegation rules per kind; it has
+    no effect on authentication.
+    """
+
+    AGENT = "agent"
+    SERVICE = "service"
+    HUMAN_PROXY = "human-proxy"
+
+
+class ClientRegistryError(ValueError):
+    """The registry could not be loaded or is not valid."""
+
+
+@dataclass(frozen=True)
+class Client:
+    client_id: str
+    name: str
+    kind: ClientKind
+    allowed_scopes: frozenset[str]
+    max_delegation_depth: int
+    active: bool
+    jwks: KeySet
+    #: Whether this client may introspect tokens issued to *other* clients.
+    #: Off by default: a resource server needs it, an agent does not, and
+    #: RFC 7662 §4 warns that introspection is an oracle in the wrong hands.
+    may_introspect: bool = False
+
+    #: Resource identifiers this client *is*. A token whose ``aud`` is one of
+    #: these was presented **to** this client, so this client may exchange it
+    #: onward (RFC 8693 delegation). Empty for an agent that only ever holds
+    #: tokens issued to itself.
+    #:
+    #: This is the audience-to-client mapping review 0003 found missing. Without
+    #: it, `aud` is only a replay guard and cannot answer "is this caller
+    #: entitled to act on this token", which is the question delegation turns on.
+    serves_audiences: frozenset[str] = frozenset()
+
+    #: Audiences this client may aim an *exchanged* token at. Empty means "any
+    #: configured audience", which is the permissive default; populate it to hold
+    #: a client to a known set of downstream services.
+    may_target_audiences: frozenset[str] = frozenset()
+
+    def __post_init__(self) -> None:
+        if not self.client_id:
+            raise ClientRegistryError("client_id must not be empty")
+        if self.max_delegation_depth < 0:
+            raise ClientRegistryError(
+                f"{self.client_id}: max_delegation_depth must not be negative"
+            )
+        if not self.jwks.keys:
+            raise ClientRegistryError(f"{self.client_id}: at least one public key is required")
+
+
+def _build_key_set(client_id: str, raw_keys: Any) -> KeySet:
+    if not isinstance(raw_keys, list) or not raw_keys:
+        raise ClientRegistryError(f"{client_id}: 'jwks' must be a non-empty list of JWKs")
+
+    for jwk in raw_keys:
+        if not isinstance(jwk, Mapping):
+            raise ClientRegistryError(f"{client_id}: each JWK must be an object")
+        leaked = PRIVATE_JWK_MEMBERS & set(jwk)
+        if leaked:
+            raise ClientRegistryError(
+                f"{client_id}: registry contains PRIVATE key material {sorted(leaked)}. "
+                "A client registry must hold public keys only; the client keeps its private key."
+            )
+        if not jwk.get("kid"):
+            raise ClientRegistryError(f"{client_id}: each JWK must carry a 'kid'")
+        alg = jwk.get("alg")
+        if alg is not None and alg not in SUPPORTED_SIGNING_ALGS:
+            raise ClientRegistryError(
+                f"{client_id}: JWK alg {alg!r} is not supported; "
+                f"expected one of {SUPPORTED_SIGNING_ALGS}"
+            )
+
+    kids = [jwk["kid"] for jwk in raw_keys]
+    if len(kids) != len(set(kids)):
+        raise ClientRegistryError(f"{client_id}: duplicate 'kid' within the same client")
+
+    try:
+        key_set = KeySet.import_key_set({"keys": list(raw_keys)})
+    except Exception as exc:  # noqa: BLE001 - surfaced as a config error
+        raise ClientRegistryError(f"{client_id}: could not import JWKS: {exc}") from exc
+
+    for key in key_set.keys:
+        if key.is_private:
+            raise ClientRegistryError(f"{client_id}: imported key is private")
+    return key_set
+
+
+#: RFC 6749 §3.3 scope-token syntax, enforced at load so a registry cannot define
+#: a "scope" that re-splits into two when it reaches a token.
+_FORBIDDEN_SCOPE_CHARS = frozenset('"\\')
+
+
+def _strict_bool(client_id: str, entry: Mapping[str, Any], field: str, default: bool) -> bool:
+    """Read a boolean without coercion.
+
+    ``bool("false")`` is ``True``. Coercing here meant ``"active": "false"``
+    silently re-enabled a client someone meant to disable, and
+    ``"may_introspect": "false"`` silently granted cross-client introspection.
+    """
+    if field not in entry:
+        return default
+    value = entry[field]
+    if not isinstance(value, bool):
+        raise ClientRegistryError(
+            f"{client_id}: {field} must be true or false, not {type(value).__name__} "
+            f'{value!r} -- a quoted string such as "false" is not a boolean'
+        )
+    return value
+
+
+def _build_scopes(client_id: str, raw: Any) -> frozenset[str]:
+    if raw is None:
+        return frozenset()
+    if not isinstance(raw, list):
+        raise ClientRegistryError(f"{client_id}: allowed_scopes must be a list")
+    scopes: set[str] = set()
+    for scope in raw:
+        if not isinstance(scope, str) or not scope:
+            raise ClientRegistryError(f"{client_id}: each scope must be a non-empty string")
+        if any(c.isspace() for c in scope):
+            raise ClientRegistryError(
+                f"{client_id}: scope {scope!r} contains whitespace; scopes are "
+                "space-delimited, so this would become two scopes in a token"
+            )
+        if _FORBIDDEN_SCOPE_CHARS & set(scope) or not scope.isprintable():
+            raise ClientRegistryError(
+                f"{client_id}: scope {scope!r} uses characters RFC 6749 s3.3 does not allow"
+            )
+        scopes.add(scope)
+    return frozenset(scopes)
+
+
+def _build_audiences(client_id: str, raw: Any) -> frozenset[str]:
+    if raw is None:
+        return frozenset()
+    if not isinstance(raw, list):
+        raise ClientRegistryError(f"{client_id}: serves_audiences must be a list")
+    out: set[str] = set()
+    for audience in raw:
+        if not isinstance(audience, str) or not audience.strip():
+            raise ClientRegistryError(
+                f"{client_id}: each entry of serves_audiences must be a non-empty string"
+            )
+        out.add(audience)
+    return frozenset(out)
+
+
+def _build_client(client_id: str, entry: Mapping[str, Any]) -> Client:
+    try:
+        kind = ClientKind(entry.get("kind", ClientKind.SERVICE))
+    except ValueError as exc:
+        raise ClientRegistryError(
+            f"{client_id}: kind must be one of {[k.value for k in ClientKind]}"
+        ) from exc
+
+    return Client(
+        client_id=client_id,
+        name=str(entry.get("name", client_id)),
+        kind=kind,
+        allowed_scopes=_build_scopes(client_id, entry.get("allowed_scopes", [])),
+        max_delegation_depth=int(entry.get("max_delegation_depth", 0)),
+        active=_strict_bool(client_id, entry, "active", default=True),
+        jwks=_build_key_set(client_id, entry.get("jwks")),
+        may_introspect=_strict_bool(client_id, entry, "may_introspect", default=False),
+        serves_audiences=_build_audiences(client_id, entry.get("serves_audiences", [])),
+        may_target_audiences=_build_audiences(client_id, entry.get("may_target_audiences", [])),
+    )
+
+
+class ClientRegistry:
+    """An immutable, in-memory set of registered clients."""
+
+    def __init__(self, clients: Iterable[Client]) -> None:
+        self._clients: dict[str, Client] = {}
+        for client in clients:
+            if client.client_id in self._clients:
+                raise ClientRegistryError(f"duplicate client_id {client.client_id!r}")
+            self._clients[client.client_id] = client
+
+    def __len__(self) -> int:
+        return len(self._clients)
+
+    def __contains__(self, client_id: object) -> bool:
+        return client_id in self._clients
+
+    def get(self, client_id: str) -> Client | None:
+        """The client, or None. Does not distinguish unknown from inactive."""
+        return self._clients.get(client_id)
+
+    def client_ids(self) -> tuple[str, ...]:
+        return tuple(self._clients)
+
+    @classmethod
+    def from_mapping(cls, data: Mapping[str, Any]) -> ClientRegistry:
+        clients = data.get("clients")
+        if not isinstance(clients, Mapping):
+            raise ClientRegistryError("registry must have a 'clients' object keyed by client_id")
+        return cls(_build_client(cid, entry) for cid, entry in clients.items())
+
+    @classmethod
+    def from_file(cls, path: str | Path) -> ClientRegistry:
+        p = Path(path)
+        if not p.is_file():
+            raise ClientRegistryError(f"client registry not found: {p}")
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise ClientRegistryError(f"{p}: invalid JSON: {exc}") from exc
+        if not isinstance(data, Mapping):
+            raise ClientRegistryError(f"{p}: top level must be an object")
+        return cls.from_mapping(data)
+
+    @classmethod
+    def empty(cls) -> ClientRegistry:
+        return cls(())

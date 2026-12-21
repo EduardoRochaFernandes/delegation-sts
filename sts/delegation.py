@@ -1,0 +1,343 @@
+"""Signed delegation assertions and the hash-linked chain.
+
+This is the part RFC 8693 leaves out
+------------------------------------
+RFC 8693 §4.1 records *who acted* in the `act` claim, but the earlier hops are
+informational: nothing in the token proves that hop N-1 actually authorised hop
+N. A resource server, and an auditor afterwards, must take the token service's
+word for the whole chain.
+
+Here each hop carries evidence instead.
+
+**The delegator signs; the delegatee presents.** To exchange a token, the acting
+client presents a `delegation_assertion`: a JWT signed with the **delegating**
+party's own key, stating that it delegates stated authority to the acting client.
+The STS verifies that signature against the delegator's registered public key
+before minting anything. A client therefore cannot invent authority it was not
+given, because it cannot produce the delegator's signature.
+
+**Who the delegator must be** is not the client's choice:
+
+* first hop — the client the subject token was issued to (`subject.client_id`);
+* later hops — the outermost actor already recorded in the chain.
+
+**The assertion is bound to one chain.** It carries `parent_hash`, which must
+equal the subject token's `chain_hash`. The same assertion therefore cannot be
+replayed onto a different chain, or onto a different token in the same chain.
+
+**The chain is hash-linked.** Each token records
+
+    chain_hash(n) = B64(SHA-256( chain_hash(n-1) || "|" || B64(SHA-256(assertion)) ))
+
+with `chain_hash(0)` the empty string. Changing any stored assertion changes its
+digest, which changes every link after it, so tampering is detectable by
+recomputation — and `verifier/` does that recomputation offline, from the stored
+assertions and the published keys, without trusting the STS's own account of the
+chain.
+
+What this still does not give you
+---------------------------------
+Hash-linking makes mutation **detectable**, not impossible. Someone who can write
+to the store can rewrite an assertion *and* every chain_hash after it, and the
+recomputation will then agree with itself. What they cannot do is forge a
+delegator's signature, so the assertions themselves remain evidence; an auditor
+comparing a chain against independently-held copies of the assertions would still
+catch it. A tamper-evident log (or simply publishing the head hash somewhere the
+STS does not control) would close this, and is not implemented.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from joserfc import jwt
+from joserfc.jws import extract_compact
+
+from .clients import Client, ClientRegistry
+from .config import SUPPORTED_SIGNING_ALGS, Settings
+from .errors import OAuthError
+from .replay import MAX_JTI_LENGTH, JtiCache, ReplayCacheFull
+
+#: ``typ`` required in a delegation assertion's header. Distinct from ``at+jwt``
+#: (access token) and from a client assertion, so the three can never be
+#: presented in each other's place.
+DELEGATION_TYP = "dlg+jwt"  # noqa: S105
+
+#: Longest assertion lifetime accepted. A delegation assertion authorises one
+#: exchange; it has no business living for hours.
+MAX_DELEGATION_LIFETIME = timedelta(seconds=300)
+
+MAX_ASSERTION_BYTES = 8192
+
+#: Separator used when hashing. ``|`` cannot occur in base64url, so the two
+#: halves of the input can never be confused for one another.
+_HASH_SEPARATOR = "|"
+
+
+class InvalidDelegation(OAuthError):
+    """The delegation assertion is missing, malformed, or does not authorise this.
+
+    Uniform on the wire with every other subject-token failure, so a caller
+    cannot probe which part it got wrong.
+    """
+
+    def __init__(self, reason_code: str) -> None:
+        super().__init__(
+            "invalid_request",
+            "subject_token is not valid",
+            status_code=400,
+            reason_code=reason_code,
+        )
+
+
+def _b64(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+def assertion_digest(assertion_jwt: str) -> str:
+    """B64url SHA-256 of the assertion exactly as it was presented."""
+    return _b64(hashlib.sha256(assertion_jwt.encode("utf-8")).digest())
+
+
+def link_hash(previous_chain_hash: str | None, assertion_jwt: str) -> str:
+    """The chain hash after appending one hop.
+
+    ``previous_chain_hash`` is the subject token's chain hash, or ``None`` for the
+    first hop (hashed as the empty string).
+    """
+    previous = previous_chain_hash or ""
+    material = f"{previous}{_HASH_SEPARATOR}{assertion_digest(assertion_jwt)}"
+    return _b64(hashlib.sha256(material.encode("utf-8")).digest())
+
+
+@dataclass(frozen=True)
+class DelegationAssertion:
+    """A verified hop: who delegated what, to whom, over which subject."""
+
+    jti: str
+    delegator: str
+    delegatee: str
+    subject: str
+    scope: frozenset[str]
+    max_depth: int
+    parent_hash: str | None
+    issued_at: datetime
+    expires_at: datetime
+    #: The assertion exactly as presented, kept so the digest can be recomputed.
+    raw: str
+
+    def digest(self) -> str:
+        return assertion_digest(self.raw)
+
+
+class AssertionStore:
+    """Verified assertions, keyed by the chain hash they produced.
+
+    The offline verifier reads this; the STS only appends to it.
+    """
+
+    def __init__(self, max_entries: int = 50_000) -> None:
+        if max_entries < 1:
+            raise ValueError("max_entries must be at least 1")
+        self._max = max_entries
+        self._by_chain_hash: dict[str, DelegationAssertion] = {}
+
+    def __len__(self) -> int:
+        return len(self._by_chain_hash)
+
+    def record(self, chain_hash: str, assertion: DelegationAssertion) -> None:
+        if len(self._by_chain_hash) >= self._max:
+            raise ReplayCacheFull("assertion store is full")
+        existing = self._by_chain_hash.get(chain_hash)
+        if existing is not None and existing.raw != assertion.raw:
+            # Two different assertions producing one chain hash would be a
+            # SHA-256 collision; refuse rather than silently overwrite evidence.
+            raise ReplayCacheFull(f"chain hash collision for {chain_hash!r}")
+        self._by_chain_hash[chain_hash] = assertion
+
+    def get(self, chain_hash: str) -> DelegationAssertion | None:
+        return self._by_chain_hash.get(chain_hash)
+
+    def export(self) -> dict[str, Any]:
+        """Everything the offline verifier needs, as plain JSON."""
+        return {
+            "assertions": {
+                chain_hash: {
+                    "jti": a.jti,
+                    "delegator": a.delegator,
+                    "delegatee": a.delegatee,
+                    "subject": a.subject,
+                    "scope": sorted(a.scope),
+                    "max_depth": a.max_depth,
+                    "parent_hash": a.parent_hash,
+                    "raw": a.raw,
+                }
+                for chain_hash, a in self._by_chain_hash.items()
+            }
+        }
+
+
+def _unverified_header_and_claims(assertion: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    try:
+        signature = extract_compact(assertion.encode("ascii"))
+        claims = json.loads(signature.payload)
+    except Exception as exc:  # noqa: BLE001
+        raise InvalidDelegation("delegation_malformed") from exc
+    if not isinstance(claims, dict):
+        raise InvalidDelegation("delegation_payload_shape")
+    return signature.headers(), claims
+
+
+def _numeric(claims: dict[str, Any], name: str) -> datetime:
+    raw = claims.get(name)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise InvalidDelegation(f"delegation_{name}_invalid")
+    try:
+        return datetime.fromtimestamp(float(raw), tz=UTC)
+    except (ValueError, OSError, OverflowError) as exc:
+        raise InvalidDelegation(f"delegation_{name}_invalid") from exc
+
+
+def verify_delegation_assertion(
+    *,
+    assertion: str | None,
+    expected_delegator: str,
+    expected_delegatee: str,
+    expected_subject: str,
+    expected_parent_hash: str | None,
+    registry: ClientRegistry,
+    jti_cache: JtiCache,
+    settings: Settings,
+    now: datetime,
+) -> DelegationAssertion:
+    """Verify one hop, or raise.
+
+    Everything the caller could choose is checked against what the server already
+    knows: the delegator is determined by the chain, not by the assertion, and the
+    parent hash must match this exact chain.
+    """
+    if not assertion:
+        raise InvalidDelegation("delegation_missing")
+    if len(assertion.encode("utf-8", errors="ignore")) > MAX_ASSERTION_BYTES:
+        raise InvalidDelegation("delegation_too_large")
+
+    header, unverified = _unverified_header_and_claims(assertion)
+
+    typ = header.get("typ")
+    if not isinstance(typ, str) or typ.lower() != DELEGATION_TYP:
+        # Stops an access token or a client assertion being presented here.
+        raise InvalidDelegation("delegation_typ_unexpected")
+
+    alg = header.get("alg")
+    if alg not in SUPPORTED_SIGNING_ALGS:
+        raise InvalidDelegation("delegation_alg_unsupported")
+
+    kid = header.get("kid")
+    if not isinstance(kid, str) or not kid:
+        raise InvalidDelegation("delegation_kid_missing")
+
+    issuer = unverified.get("iss")
+    if not isinstance(issuer, str):
+        raise InvalidDelegation("delegation_iss_type")
+    # The delegator is whoever the chain says it must be. An assertion signed by
+    # anyone else is not evidence of this hop, however valid it is in itself.
+    if issuer != expected_delegator:
+        raise InvalidDelegation("delegation_wrong_delegator")
+
+    delegator: Client | None = registry.get(issuer)
+    if delegator is None or not delegator.active:
+        raise InvalidDelegation("delegation_delegator_unknown")
+
+    key = next((k for k in delegator.jwks.keys if k.kid == kid), None)
+    if key is None:
+        raise InvalidDelegation("delegation_kid_unknown")
+
+    try:
+        verified = jwt.decode(assertion, key, algorithms=[alg]).claims
+    except Exception as exc:  # noqa: BLE001
+        raise InvalidDelegation("delegation_signature_invalid") from exc
+
+    if verified.get("iss") != expected_delegator:
+        raise InvalidDelegation("delegation_claims_tampered")
+
+    audience = verified.get("aud")
+    accepted = {settings.issuer, settings.token_endpoint}
+    aud_values = (
+        {audience}
+        if isinstance(audience, str)
+        else {v for v in audience if isinstance(v, str)}
+        if isinstance(audience, list)
+        else set()
+    )
+    if not aud_values & accepted:
+        raise InvalidDelegation("delegation_audience_mismatch")
+
+    if verified.get("sub") != expected_subject:
+        # The authority being delegated must concern the token's own subject.
+        raise InvalidDelegation("delegation_subject_mismatch")
+
+    grant = verified.get("dlg")
+    if not isinstance(grant, dict):
+        raise InvalidDelegation("delegation_grant_shape")
+    if grant.get("to") != expected_delegatee:
+        raise InvalidDelegation("delegation_wrong_delegatee")
+
+    raw_scope = grant.get("scope")
+    if not isinstance(raw_scope, str):
+        raise InvalidDelegation("delegation_scope_shape")
+    scope = frozenset(raw_scope.split())
+
+    max_depth = grant.get("max_depth")
+    if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 1:
+        raise InvalidDelegation("delegation_max_depth_invalid")
+
+    parent_hash = grant.get("parent_hash")
+    if parent_hash is not None and not isinstance(parent_hash, str):
+        raise InvalidDelegation("delegation_parent_hash_shape")
+    # Binds the assertion to one chain: without this it could be replayed onto
+    # any other token the same delegator ever authorised.
+    if (parent_hash or None) != (expected_parent_hash or None):
+        raise InvalidDelegation("delegation_parent_hash_mismatch")
+
+    expires_at = _numeric(verified, "exp")
+    skew = timedelta(seconds=settings.clock_skew_seconds)
+    if expires_at <= now - skew:
+        raise InvalidDelegation("delegation_expired")
+    if expires_at > now + MAX_DELEGATION_LIFETIME + skew:
+        raise InvalidDelegation("delegation_lifetime_too_long")
+
+    issued_at = _numeric(verified, "iat")
+    if issued_at > now + skew:
+        raise InvalidDelegation("delegation_issued_in_future")
+    if expires_at - issued_at > MAX_DELEGATION_LIFETIME:
+        raise InvalidDelegation("delegation_lifetime_too_long")
+
+    jti = verified.get("jti")
+    if not isinstance(jti, str) or not jti or len(jti) > MAX_JTI_LENGTH:
+        raise InvalidDelegation("delegation_jti_invalid")
+
+    # One assertion authorises one exchange.
+    try:
+        first_use = jti_cache.claim(f"dlg:{delegator.client_id}", jti, expires_at + skew, now=now)
+    except ReplayCacheFull as exc:
+        raise InvalidDelegation("delegation_replay_cache_full") from exc
+    if not first_use:
+        raise InvalidDelegation("delegation_replayed")
+
+    return DelegationAssertion(
+        jti=jti,
+        delegator=delegator.client_id,
+        delegatee=expected_delegatee,
+        subject=expected_subject,
+        scope=scope,
+        max_depth=max_depth,
+        parent_hash=parent_hash or None,
+        issued_at=issued_at,
+        expires_at=expires_at,
+        raw=assertion,
+    )

@@ -1,0 +1,110 @@
+"""RFC 8414 Authorization Server Metadata.
+
+Two decisions are encoded here.
+
+**No authorization endpoint.** This STS serves software, not browsers: no
+redirect, no consent screen, no front channel. RFC 8414 §2 permits omitting
+``authorization_endpoint`` when no supported grant type uses it. See
+``docs/adr/0001-no-authorization-endpoint.md``.
+
+**Nothing is advertised that is not served.** The document is built from the set
+of endpoints the application actually registered, so a half-built server
+describes itself honestly. Advertising a ``token_endpoint`` that returns 404 is
+worse than advertising nothing: a client would treat the server as usable.
+Per-endpoint authentication members are emitted only alongside their endpoint,
+which is also what RFC 8414 requires when ``private_key_jwt`` is offered.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+from .config import SUPPORTED_SIGNING_ALGS, Settings
+
+#: Token type identifiers from RFC 8693 §3.
+ACCESS_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:access_token"  # noqa: S105
+JWT_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:jwt"  # noqa: S105
+
+#: Scopes understood by the demo resource server. Real deployments replace this.
+DEFAULT_SCOPES: tuple[str, ...] = (
+    "inventory.read",
+    "inventory.write",
+    "orders.read",
+    "orders.write",
+)
+
+#: Endpoint members whose presence requires companion authentication members,
+#: mapped to the prefix RFC 8414 uses for those members.
+_AUTHENTICATED_ENDPOINTS: Mapping[str, str] = {
+    "token_endpoint": "token_endpoint",
+    "introspection_endpoint": "introspection_endpoint",
+    "revocation_endpoint": "revocation_endpoint",
+}
+
+#: The only client authentication method this STS will ever offer. Shared
+#: secrets are precisely what the project exists to avoid.
+CLIENT_AUTH_METHODS: tuple[str, ...] = ("private_key_jwt",)
+
+
+def authorization_server_metadata(
+    settings: Settings,
+    *,
+    endpoints: Mapping[str, str],
+    grant_types: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Build the metadata document.
+
+    :param endpoints: metadata member name -> URL, for endpoints that are
+        actually registered and serving. ``jwks_uri`` is expected here too.
+    :param grant_types: grant types the token endpoint actually implements.
+        Required, and emitted even when empty, whenever a ``token_endpoint`` is
+        registered -- RFC 8414 §2 says that omitting ``grant_types_supported``
+        means the default ``["authorization_code", "implicit"]``, so staying
+        silent would advertise two flows this server does not have. Must be
+        ``None`` when there is no token endpoint.
+    """
+    has_token_endpoint = "token_endpoint" in endpoints
+
+    if grant_types is not None and not has_token_endpoint:
+        raise ValueError("cannot advertise grant types without a token_endpoint")
+    if has_token_endpoint and grant_types is None:
+        raise ValueError(
+            "grant_types must be given (possibly empty) when a token_endpoint is "
+            "registered, because RFC 8414 defaults the member to "
+            "['authorization_code', 'implicit'] when it is omitted"
+        )
+
+    doc: dict[str, Any] = {
+        "issuer": settings.issuer,
+        # Empty, not absent: there is no front channel, but RFC 8414 lists this
+        # member as required. See ADR 0001 for why empty rather than omitted.
+        "response_types_supported": [],
+        # Also empty, which overrides the RFC default of ["query", "fragment"].
+        # Those modes only have meaning at an authorization endpoint.
+        "response_modes_supported": [],
+        "code_challenge_methods_supported": [],
+        "scopes_supported": list(DEFAULT_SCOPES),
+        "service_documentation": settings.service_documentation,
+    }
+
+    doc.update(dict(endpoints))
+
+    if has_token_endpoint:
+        # Emitted even when empty: see the note on the parameter above.
+        doc["grant_types_supported"] = list(grant_types or ())
+
+    for member, prefix in _AUTHENTICATED_ENDPOINTS.items():
+        if member in endpoints:
+            doc[f"{prefix}_auth_methods_supported"] = list(CLIENT_AUTH_METHODS)
+            # Required by RFC 8414 whenever private_key_jwt or client_secret_jwt
+            # appears in the corresponding auth methods member.
+            doc[f"{prefix}_auth_signing_alg_values_supported"] = list(SUPPORTED_SIGNING_ALGS)
+
+    if "token_endpoint" in endpoints:
+        # Informational, not defined by RFC 8414: which RFC 8693 token types the
+        # exchange endpoint accepts as subject or actor tokens.
+        doc["subject_token_types_supported"] = [ACCESS_TOKEN_TYPE, JWT_TOKEN_TYPE]
+        doc["actor_token_types_supported"] = [ACCESS_TOKEN_TYPE, JWT_TOKEN_TYPE]
+
+    return doc

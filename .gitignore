@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.db
+*.sqlite3
+.env
+# Never commit private key material. Dev keys are generated at runtime.
+keys/
+*.pem
+!docs/**/*.pem.example

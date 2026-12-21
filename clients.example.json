@@ -1,0 +1,75 @@
+{
+  "_comment": [
+    "Example client registry. Copy to clients.json and set STS_CLIENT_REGISTRY_PATH.",
+    "PUBLIC KEYS ONLY. The server refuses to start if any entry contains private",
+    "key material (d, p, q, dp, dq, qi, k): the client keeps its private key and",
+    "proves possession by signing an assertion with it.",
+    "The 'kid' must be the key's RFC 7638 thumbprint, which is what the client",
+    "puts in its assertion header.",
+    "To generate a keypair: .venv/Scripts/python.exe -c \"from joserfc.jwk import ECKey; import json; k=ECKey.generate_key('P-256', auto_kid=True); print(json.dumps({'public': k.as_dict(private=False) | {'kid': k.thumbprint(), 'use': 'sig', 'alg': 'ES256'}, 'private_KEEP_SECRET': k.as_dict(private=True) | {'kid': k.thumbprint()}}, indent=2))\"",
+    "Set STS_RESOURCE_AUDIENCES to the resource identifiers this server mints for, e.g. STS_RESOURCE_AUDIENCES='[\"https://api.example.com/inventory\"]'. With none set the token endpoint returns invalid_target (see ADR 0004).",
+    "may_introspect lets a client introspect tokens issued to OTHER clients. A resource server needs it; an agent does not. It does NOT grant revocation."
+  ],
+  "clients": {
+    "inventory-agent": {
+      "name": "Inventory reconciliation agent",
+      "kind": "agent",
+      "allowed_scopes": [
+        "inventory.read"
+      ],
+      "max_delegation_depth": 2,
+      "active": true,
+      "jwks": [
+        {
+          "kty": "EC",
+          "crv": "P-256",
+          "x": "REPLACE_WITH_BASE64URL_X_COORDINATE",
+          "y": "REPLACE_WITH_BASE64URL_Y_COORDINATE",
+          "kid": "REPLACE_WITH_RFC7638_THUMBPRINT",
+          "use": "sig",
+          "alg": "ES256"
+        }
+      ]
+    },
+    "orders-api": {
+      "name": "Orders service (resource server: may introspect)",
+      "kind": "service",
+      "allowed_scopes": [
+        "orders.read",
+        "orders.write"
+      ],
+      "max_delegation_depth": 0,
+      "active": true,
+      "jwks": [
+        {
+          "kty": "EC",
+          "crv": "P-256",
+          "x": "REPLACE_WITH_BASE64URL_X_COORDINATE",
+          "y": "REPLACE_WITH_BASE64URL_Y_COORDINATE",
+          "kid": "REPLACE_WITH_RFC7638_THUMBPRINT",
+          "use": "sig",
+          "alg": "ES256"
+        }
+      ],
+      "may_introspect": true
+    },
+    "decommissioned-bot": {
+      "name": "Retired bot, kept to show deactivation",
+      "kind": "agent",
+      "allowed_scopes": [],
+      "max_delegation_depth": 0,
+      "active": false,
+      "jwks": [
+        {
+          "kty": "EC",
+          "crv": "P-256",
+          "x": "REPLACE_WITH_BASE64URL_X_COORDINATE",
+          "y": "REPLACE_WITH_BASE64URL_Y_COORDINATE",
+          "kid": "REPLACE_WITH_RFC7638_THUMBPRINT",
+          "use": "sig",
+          "alg": "ES256"
+        }
+      ]
+    }
+  }
+}

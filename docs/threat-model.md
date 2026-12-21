@@ -1,0 +1,110 @@
+# Threat model
+
+Scope: what this STS defends against, and — more importantly — what it does not.
+Kept current as phases land. Anything in "Not defended" must stay visible in the
+README rather than be quietly dropped.
+
+## Assets
+
+| Asset | Why it matters |
+|---|---|
+| STS signing private keys | Possession allows minting any token, as any subject, with any chain |
+| Client private keys | Possession allows impersonating that client and delegating as it |
+| Delegation assertions | The evidence that a hop was authorised; forgery breaks the audit trail |
+| Audit log | The record an auditor relies on; silent mutation defeats the project's purpose |
+
+## Defended
+
+| Threat | Control | Test |
+|---|---|---|
+| Private key material served in the JWKS | `public_jwks()` re-checks every published JWK for private members and refuses to serve them | `tests/negative/test_no_private_key_leak.py` |
+| Private material reachable through a snapshot, `repr()` or an error page | `KeyRecord` is frozen and holds a public-only key; `signing_key()` is the single private accessor; the 500 path is asserted clean | same file |
+| Key ids assigned arbitrarily or collided | `kid` is the RFC 7638 thumbprint, recomputed independently in tests against the RFC's published vector; a collision raises | `test_kid_is_an_independently_recomputed_rfc7638_thumbprint` |
+| **Rotation breaking verifiers with a cached JWKS** | Staged rotation: a key is published as `PENDING` for at least the JWKS cache lifetime before it signs anything | `test_published_key_does_not_sign_until_promoted` |
+| **Rotation stranding tokens that have not expired** | `key_retirement_grace_seconds >= access_token_ttl + clock_skew`, enforced in `Settings` | `test_grace_shorter_than_a_token_lifetime_is_rejected` |
+| **Trusting a key past its grace period** | `published()` filters on `retiring_until` itself, so publication never depends on a sweep having run | `test_expired_key_is_unpublished_even_without_calling_expire_due` |
+| **Unbounded JWKS growth under frequent rotation** | `max_published_keys` caps the document; oldest `RETIRING` evicted first, active and staged never | `test_published_key_count_is_capped` |
+| Losing the ability to sign by retiring the wrong key | `retire()` refuses the active key; `expire_due()` cannot touch it | `test_cannot_retire_the_active_key` |
+| Symmetric or `none` algorithms being advertised or used | Closed allowlist in config; metadata asserts no `HS*` and no `none` | `test_unsafe_signing_algorithms_are_rejected` |
+| Shared client secrets | Only `private_key_jwt` is advertised; no `client_secret_*` method exists | `test_no_shared_secret_auth_method_is_ever_offered` |
+| **Issuer spoofing via a prefix match** | Issuer parsed with `urlparse`; hostname matched exactly, userinfo and paths rejected | `tests/unit/test_config.py` |
+| **Advertising endpoints that do not exist** | Metadata built only from registered routes; every advertised URL is requested in a test | `tests/negative/test_metadata_honesty.py` |
+| Store corruption under concurrent rotation | One lock, held across every multi-entry mutation; snapshots prevent external mutation | `tests/unit/test_concurrency.py` |
+| Unsigned or HMAC-signed client assertions | `typ` and `alg` rejected from the header before any key is touched | `test_alg_none_is_refused`, `test_symmetric_algorithm_is_refused` |
+| An access token presented as a client assertion | `typ` must be absent or `JWT`; `at+jwt` is refused | `test_an_access_token_type_is_refused_as_a_client_assertion` |
+| Verifying against a key the claimed client does not own | `kid` is required and selects exactly one of that client's registered keys; nothing else is tried | `test_an_unknown_kid_is_refused`, `test_a_multi_key_client_is_verified_against_the_named_key` |
+| **Replay of an assertion during the clock-skew window after `exp`** | The `jti` is retained until `exp + skew`, not `exp` | `test_an_expired_assertion_inside_the_skew_window_cannot_be_replayed` |
+| **One client filling the replay cache and locking out the rest** | Per-client quota, capped by the global limit and released as entries expire | `test_one_client_cannot_lock_out_another` |
+| Replay cache exhaustion by oversized nonces | `jti` capped at 128 characters | `test_an_oversized_jti_is_refused` |
+| Client enumeration by response content | Every client-identity failure returns an identical `invalid_client` body | `test_every_client_identity_failure_looks_identical_on_the_wire` |
+| Client enumeration by latency | An unknown client still pays for a signature verification against a throwaway key | `test_an_unknown_client_still_pays_for_a_signature_verification` |
+| A `client_id` parameter contradicting the assertion | RFC 7521 §4.2 mismatch is rejected | `test_a_mismatched_client_id_parameter_is_refused` |
+| Private client keys in the registry file | Load refuses any JWK carrying private members | `test_registry_keys_must_be_public` |
+| Unexpected failures escaping as a differently-shaped 500 | One exception boundary maps anything unexpected to `invalid_client` | `test_malformed_audience_arrays_reject_cleanly` |
+| A client widening its own scope | Scope narrows only, against the registry's `allowed_scopes`; RFC 6749 §3.3 syntax enforced | `test_requesting_a_scope_the_client_lacks_is_refused` |
+| A token replayable at a service it was not meant for | `aud` comes from a configured allowlist; the server refuses to guess (ADR 0004) | `test_an_unknown_resource_is_refused`, PyJWT audience test |
+| **Reading another client's token through introspection** | Only the token's owner, or a client explicitly flagged `may_introspect`, sees anything; everyone else gets `{"active": false}` | `test_another_client_cannot_introspect_your_token` |
+| **Destroying another client's token through revocation** | Only the owner's revocation takes effect; others get 200 without any change, so existence is not confirmed either | `test_another_client_cannot_revoke_your_token` |
+| Reading permission escalating into destruction | `may_introspect` does not grant revocation | `test_a_client_flagged_for_introspection_still_cannot_revoke` |
+| A forged or foreign JWT introspecting as active | Signature is verified against the STS's own keys and `iss` is checked before any claim is trusted | `test_a_token_signed_by_someone_else_is_not_recognised`, `test_a_token_from_a_different_issuer_is_not_recognised` |
+| Issuing a token that could never be revoked | Recorded in the store before it reaches the wire; issuance fails closed when it cannot be | `test_an_exhausted_token_quota_fails_closed_...` |
+| One client exhausting token issuance for everyone | Per-client token quota as well as a global one | `test_one_clients_token_quota_does_not_block_another` |
+| Introspection distinguishing expired from never-existed | Both answer `{"active": false}` and nothing else (RFC 7662 §4) | `test_an_inactive_token_reveals_nothing_but_its_state` |
+| **A forged token carrying a real `jti`** | Signature, issuer and `typ` are all checked before the store is consulted; proven by mutation, not just asserted | `tests/negative/test_token_verification.py` |
+| **A token signed by a key that has left the JWKS becoming unrevocable** | Verification uses every remembered key, not only published ones | `test_a_token_signed_by_a_retired_key_stays_revocable` |
+| A token whose `kid` names a different key than signed it | kid, alg and key are read in one lock acquisition | `test_the_header_kid_always_matches_the_key_that_signed` |
+| An access token introspecting as something else, or vice versa | `typ` must be `at+jwt` (RFC 9068 §2.1) | `test_a_real_jti_without_the_access_token_type_is_rejected` |
+| A quoted `"false"` re-enabling a disabled client or granting introspection | Registry booleans are not coerced | `test_a_quoted_false_does_not_enable_a_disabled_client` |
+| A client silently receiving full scope when it asked for none | A supplied-but-empty scope is an error | `test_a_supplied_but_empty_scope_is_an_error_not_the_default` |
+| **A client acting on a token merely handed to it (confused deputy)** | It must either own the token or serve its `aud` (`serves_audiences`); refusal is identical to an invalid token | `test_a_client_that_serves_nothing_cannot_act_on_a_handed_token` |
+| **Scope regained across a delegation chain** | Bounded at every hop by the subject token's scope *and* the acting client's registration | `test_an_exchanged_token_cannot_regain_scope` |
+| **A chain extended indefinitely by two services passing a token back and forth** | A client may not appear twice in one chain | `test_a_client_cannot_appear_twice_in_one_chain` |
+| An unbounded chain | Per-client `max_delegation_depth` plus a hard ceiling of 10 | `test_the_chain_depth_limit_is_enforced` |
+| A credential's life extended by chaining | An exchanged token never outlives its subject | `test_an_exchanged_token_never_outlives_its_subject` |
+| The actor erased from the record (impersonation) | Only delegation is implemented; there is no code path that omits `act` (ADR 0005) | removing the nesting fails 5 tests |
+| **A hop that nobody authorised** | An exchange requires a `delegation_assertion` signed by the party the chain says must authorise it | `test_an_exchange_without_a_hop_proof_is_refused` |
+| **A client signing its own authorisation** | The expected delegator comes from the chain, never from the request | `test_a_client_cannot_sign_its_own_authorisation` |
+| **A hop proof replayed onto another chain** | `parent_hash` binds it to one chain position; `jti` makes it single-use | `test_an_assertion_cannot_be_replayed_onto_another_chain` |
+| A forged signature under the delegator's real `kid` | Verified against that client's registered key | `test_a_signature_from_another_key_under_the_delegators_kid_is_refused` |
+| Scope beyond what was actually delegated | A third ceiling, on top of the subject token and the actor's registration | `test_scope_is_bounded_by_what_was_actually_delegated` |
+| An altered chain passing an audit | Recomputed offline by `verifier/`, with PyJWT and its own hash implementation | `tests/unit/test_verifier.py` |
+| A client nominating someone else as the actor | `actor_token`, when present, must name the authenticated client and be live | `test_an_actor_token_naming_another_client_is_refused`, `test_a_revoked_actor_token_is_refused` |
+| **Delegated authority surviving revocation of the token it came from** | Records carry `parent_jti`; a revoked or expired ancestor makes the whole subtree inactive | `test_revoking_a_subject_token_withdraws_everything_delegated_from_it` |
+| A registry mistake allowing an unbounded chain | `MAX_CHAIN_DEPTH` caps any per-client allowance at 10 | `test_the_hard_ceiling_bounds_a_registry_that_allows_too_much` |
+| The subject reappearing as an actor on its own chain | Refused once the token has been delegated | `test_the_subject_cannot_reappear_as_an_actor_on_its_own_chain` |
+| An exchanged token aimed at an unrelated service | Opt-in `may_target_audiences` per client | `test_a_client_can_be_held_to_a_set_of_downstream_audiences` |
+
+## Not defended — current gaps
+
+These are real and must not be presented as solved.
+
+| Gap | Consequence | Status |
+|---|---|---|
+| **Private keys live in process memory and are regenerated on restart** | Every restart invalidates all issued tokens. No persistence, no KMS, no HSM. | Out of scope for this project. Documented, not fixed |
+| **Multiple worker processes each hold different keys** | The JWKS a client fetches may come from one worker and the token it must verify from another. `_warn_if_multiprocess()` raises on `WEB_CONCURRENCY`, `UVICORN_WORKERS` and `GUNICORN_WORKERS` above 1, but **cannot detect `uvicorn --workers` from inside a worker** | Best-effort guard; run one worker |
+| **No rate limiting per client** | The replay quota bounds cache occupancy, but nothing bounds request *rate*. A client with a valid key can still hammer the endpoint | Not planned; noted |
+| **Replay cache is in-memory and single-process** | A restart inside an assertion's lifetime permits one replay of each outstanding assertion | Accepted, consistent with the signing keys |
+| **A revoked token keeps a valid signature until it expires** | A resource server that only checks the signature keeps accepting it. Anything needing prompt revocation must introspect. This is inherent to self-contained tokens, not a bug | Documented; asserted by `test_a_revoked_token_still_verifies_cryptographically` |
+| **No per-client audience entitlement** | Any authenticated client may request any configured resource. `resource_audiences` is a server-wide list, **not an authorization boundary** — Phase 3 must not treat it as one | Noted in ADR 0004 and review 0003; gap, not a bug |
+| **`may_introspect` is global, not per-audience** | A flagged resource server sees the jti, client_id, scope and audience of every token, for every resource | Review 0003 finding 5; the right next step, not implemented |
+| `/healthz` is unauthenticated and purges under the store lock | Exposes counters and the active `kid`; an O(n) sweep is reachable by anyone | Noted, not fixed |
+| Only one `aud` value per token | A client needing two services requests two tokens | Deliberate narrowing, ADR 0004 |
+| **A rewritten store that rewrites every link after it** | Hash-linking makes tampering *detectable*, not impossible. Someone with write access can alter an assertion and recompute every later `chain_hash` so the chain agrees with itself. They cannot forge a delegator's signature, so an auditor holding independent copies of the assertions still catches it. Publishing the head hash outside the STS would close this and is **not implemented** | Accepted; ADR 0007 |
+| **`require_delegation_assertions` can be switched off** | Returns the server to RFC 8693's unproven chain. Defaults to on; this is a weakening, not a neutral option | Accepted; ADR 0007 |
+| **A compromised client key forges that client's hops** | The delegator's key is the entire trust anchor for its own delegations | Accepted; ADR 0007 |
+| `dlg+jwt` is not an IETF-specified mechanism | It is this project's invention, informed by the agent-delegation drafts but conformant to none of them. Never describe it as a standard | Accepted; ADR 0007 |
+| **`serves_audiences` is trusted registry input** | A registry listing every audience against every client restores the confused deputy, and the server cannot detect that mistake | Accepted; ADR 0006 |
+| The cycle rule is per-chain, not global | A client can still appear in two different chains derived from the same subject token | Accepted; ADR 0006 |
+| **`may_target_audiences` is off by default** | Empty means "any configured audience". A deployment that does not populate it gets the previous, permissive behaviour — this is opt-in tightening, not a default protection | Accepted; review 0004 finding 4 |
+| `actor_token` has no effect on the issued token | It is validated and discarded; the actor is always the authenticated client. Asserted in a test so the no-op is deliberate | Accepted; review 0004 finding 6 |
+| Audit log append-only by convention, not enforced | An attacker with database write access can rewrite history | Phase 4 — hash-linking makes mutation *detectable*, not impossible |
+| No rate limiting | Key generation and signature verification are CPU-bound | Not planned; noted |
+| Transport is plain HTTP in development | Tokens observable on the wire | `http://` is permitted only for localhost, 127.0.0.1 and ::1 |
+| Not verified on Python 3.12 | The project claims `>=3.12` but only 3.13 is installed locally; CI covers both | Do not claim 3.12 support until CI has run |
+| No coverage threshold, no type checking in the gate | Untested branches and type errors can land | Candidate for the Phase 2 gate |
+
+## Assumptions
+
+- Clients register out of band; there is no dynamic registration, so the client registry is trusted input.
+- Clock skew between clients and the STS is bounded by `clock_skew_seconds` (default 60s).
+- The offline verifier (Phase 4) trusts the published JWKS but **not** the STS's own claims about a chain. That distinction is the whole point and should be stated explicitly in the demo.

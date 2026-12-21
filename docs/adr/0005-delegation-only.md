@@ -1,0 +1,49 @@
+# ADR 0005 — Delegation only: impersonation is refused
+
+**Status:** accepted · **Date:** 2026-12-20 · **Phase:** 3
+
+## Context
+
+RFC 8693 §1.1 defines two outcomes for a token exchange:
+
+- **Impersonation** — the issued token is indistinguishable from one the subject
+  obtained itself. The acting party leaves no trace.
+- **Delegation** — the issued token keeps the subject in `sub` and names the
+  acting party in `act`.
+
+The specification supports both and leaves the choice to the deployment.
+
+## Decision
+
+This server implements **delegation only**. Every exchanged token carries an
+`act` claim naming the acting client. There is no request shape that produces a
+token without one, and `requested_token_type` values this server cannot issue as
+a delegated access token are rejected rather than quietly downgraded.
+
+## Rationale
+
+Impersonation erases exactly the fact this project exists to record. A token that
+cannot be distinguished from one the subject obtained directly makes the question
+"who actually did this, and who authorised them" unanswerable from the token —
+which is the auditor's question from Keycloak issue #50690 that motivated the
+whole project.
+
+Supporting both and letting configuration choose would mean the interesting
+property is optional, and an optional audit trail is not an audit trail.
+
+## Honest limitations
+
+- This is a **narrower** server than RFC 8693 describes. A deployment that
+  genuinely needs impersonation — some legacy service-account patterns do —
+  cannot use it. That is a deliberate reduction in function, not an oversight.
+- `act` as built here is **informational**, exactly as RFC 8693 §4.1 leaves it.
+  It records who acted; nothing in the token proves each hop authorised the next.
+  **Until Phase 4 adds signed hop assertions and a hash-linked chain, this server
+  is as unverifiable as the standard it implements.** Do not describe the chain
+  as "verifiable" before then.
+
+## Consequences
+
+- `sts/exchange.py` always calls `build_act_chain`; there is no branch that omits it.
+- `test_an_exchange_records_the_actor_and_keeps_the_subject` and the three-hop
+  test lock the shape in; removing the nesting fails 5 tests.

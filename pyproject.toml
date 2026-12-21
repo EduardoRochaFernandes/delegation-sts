@@ -1,0 +1,58 @@
+[project]
+name = "delegation-sts"
+version = "0.1.0"
+description = "A Security Token Service for non-human identities, with a verifiable delegation chain."
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "cryptography>=44",
+    "joserfc>=1.0",
+    "sqlalchemy>=2.0",
+    "pydantic-settings>=2.6",
+    # Required by FastAPI to parse application/x-www-form-urlencoded bodies,
+    # which is how RFC 6749 s3.2 says token endpoint requests arrive.
+    "python-multipart>=0.0.20",
+]
+
+[project.optional-dependencies]
+dev = [
+    # The offline verifier deliberately uses a different JOSE library from the
+    # server, so a shared bug cannot cancel itself out.
+    "pyjwt[crypto]>=2.10",
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+    "httpx>=0.28",
+    "hypothesis>=6.120",
+    "ruff>=0.8",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q --strict-markers"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "negative: asserts the server correctly REJECTS something",
+    "interop: validates against a third-party library or implementation",
+    "differential: compares behaviour against another implementation",
+]
+# Warnings are errors: a deprecation in a security-sensitive dependency is a
+# finding, not noise. Known third-party warnings are listed explicitly so that
+# any *new* one fails the build.
+filterwarnings = [
+    "error",
+    # starlette's TestClient advertises httpx2; it does not affect the server.
+    "ignore:Using `httpx` with `starlette.testclient` is deprecated:DeprecationWarning",
+    "ignore:Using `httpx` with `starlette.testclient` is deprecated",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S"]
+# S101 (assert) is fine in tests.
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106"]

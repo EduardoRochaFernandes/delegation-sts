@@ -1,0 +1,432 @@
+"""FastAPI application.
+
+Phase 1a served discovery. Phase 1b added ``private_key_jwt`` client
+authentication. Phase 2 issues RFC 9068 access tokens for the
+``client_credentials`` grant, and answers introspection (RFC 7662) and
+revocation (RFC 7009).
+
+The metadata document is built from the endpoints registered here and the grant
+types actually implemented, so it cannot describe capabilities the server does
+not have.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from datetime import UTC, datetime
+from typing import Annotated
+
+from fastapi import FastAPI, Form, Request, Response
+from fastapi.responses import JSONResponse
+
+from .clientauth import authenticate_client
+from .clients import Client, ClientRegistry
+from .config import TOKEN_EXCHANGE_GRANT, Settings
+from .delegation import AssertionStore
+from .errors import OAuthError, UnsupportedGrantType
+from .exchange import validate_exchange
+from .keystore import KeyStore
+from .metadata import ACCESS_TOKEN_TYPE, authorization_server_metadata
+from .replay import JtiCache
+from .tokens import (
+    TokenStore,
+    introspection_response,
+    issue_access_token,
+    issue_exchanged_token,
+    lookup_token,
+    resolve_audience,
+    resolve_scope,
+)
+
+#: RFC 8414 §3 defines this path for OAuth authorization server metadata.
+METADATA_PATH = "/.well-known/oauth-authorization-server"
+
+CLIENT_CREDENTIALS_GRANT = "client_credentials"  # noqa: S105
+
+#: Grant types actually implemented.
+SUPPORTED_GRANT_TYPES: tuple[str, ...] = (CLIENT_CREDENTIALS_GRANT, TOKEN_EXCHANGE_GRANT)
+
+#: Token type hints this server understands (RFC 7009 §2.1). Refresh tokens do
+#: not exist here, so asking to revoke one is an error rather than a no-op.
+SUPPORTED_TOKEN_TYPE_HINTS: tuple[str, ...] = ("access_token",)
+
+logger = logging.getLogger("sts")
+audit = logging.getLogger("sts.audit")
+
+_WORKER_COUNT_VARS = ("WEB_CONCURRENCY", "UVICORN_WORKERS", "GUNICORN_WORKERS")
+
+
+def _warn_if_multiprocess() -> None:
+    """Signing keys, the replay cache and the token store are all in memory.
+
+    Two workers means two different active keys, two independent replay caches
+    and two token stores -- so a token issued by one worker could not be revoked
+    through the other. There is no portable way to detect ``uvicorn --workers``
+    from inside a worker, so this is best-effort and the guarantee is documented.
+    """
+    for var in _WORKER_COUNT_VARS:
+        raw = os.environ.get(var)
+        if raw and raw.strip() not in ("", "1"):
+            raise RuntimeError(
+                f"{var}={raw} indicates multiple worker processes. Signing keys, the replay "
+                "cache and the token store are held in process memory, so workers would "
+                "disagree about all three and revocation would not work. Run a single "
+                "worker, or implement shared state first (see docs/threat-model.md)."
+            )
+
+
+def create_app(
+    settings: Settings | None = None,
+    keystore: KeyStore | None = None,
+    registry: ClientRegistry | None = None,
+    jti_cache: JtiCache | None = None,
+    token_store: TokenStore | None = None,
+    assertion_store: AssertionStore | None = None,
+) -> FastAPI:
+    """Build the application. Every dependency is injectable for tests."""
+    if settings is None:
+        settings = Settings()
+    # `is None`, never `or`: JtiCache, TokenStore and ClientRegistry all define
+    # __len__, so an *empty* one is falsy. `x or default()` silently discarded an
+    # injected empty store and built a fresh one instead -- which made the token
+    # quota tests pass against a store the caller never saw.
+    if keystore is None:
+        keystore = KeyStore(
+            alg=settings.signing_alg,
+            retirement_grace_seconds=settings.key_retirement_grace_seconds,
+        )
+    if registry is None:
+        registry = (
+            ClientRegistry.from_file(settings.client_registry_path)
+            if settings.client_registry_path
+            else ClientRegistry.empty()
+        )
+    if jti_cache is None:
+        jti_cache = JtiCache(
+            max_entries=settings.replay_cache_max_entries,
+            max_entries_per_client=settings.replay_cache_max_entries_per_client,
+        )
+    if assertion_store is None:
+        assertion_store = AssertionStore()
+    if token_store is None:
+        token_store = TokenStore(
+            max_tokens=settings.token_store_max,
+            max_tokens_per_client=settings.token_store_max_per_client,
+        )
+
+    app = FastAPI(
+        title="Delegation STS",
+        version="0.2.0",
+        description="A Security Token Service for non-human identities.",
+    )
+    app.state.settings = settings
+    app.state.keystore = keystore
+    app.state.registry = registry
+    app.state.jti_cache = jti_cache
+    app.state.token_store = token_store
+    app.state.assertion_store = assertion_store
+
+    endpoints = {
+        "jwks_uri": settings.jwks_uri,
+        "token_endpoint": settings.token_endpoint,
+        "introspection_endpoint": settings.introspection_endpoint,
+        "revocation_endpoint": settings.revocation_endpoint,
+    }
+
+    def _authenticate(
+        client_assertion: str | None,
+        client_assertion_type: str | None,
+        client_id: str | None,
+    ) -> Client:
+        return authenticate_client(
+            client_assertion=client_assertion,
+            client_assertion_type=client_assertion_type,
+            registry=registry,
+            jti_cache=jti_cache,
+            settings=settings,
+            client_id=client_id,
+        )
+
+    @app.exception_handler(OAuthError)
+    async def _oauth_error_handler(request: Request, exc: OAuthError) -> JSONResponse:
+        claimed = exc.claimed_client_id
+        audit.info(
+            "auth_failure error=%s reason=%s client=%s path=%s",
+            exc.error,
+            exc.reason_code,
+            repr(claimed[:64]) if claimed else "-",
+            request.url.path,
+        )
+        return exc.to_response()
+
+    @app.get(METADATA_PATH)
+    def metadata() -> JSONResponse:
+        return JSONResponse(
+            authorization_server_metadata(
+                settings, endpoints=endpoints, grant_types=SUPPORTED_GRANT_TYPES
+            ),
+            headers={"Cache-Control": f"public, max-age={settings.metadata_cache_max_age_seconds}"},
+        )
+
+    @app.get("/jwks.json")
+    def jwks() -> JSONResponse:
+        keystore.expire_due()
+        return JSONResponse(
+            keystore.public_jwks(),
+            headers={"Cache-Control": f"public, max-age={settings.jwks_cache_max_age_seconds}"},
+        )
+
+    @app.post("/token")
+    def token(
+        grant_type: Annotated[str | None, Form()] = None,
+        client_assertion: Annotated[str | None, Form()] = None,
+        client_assertion_type: Annotated[str | None, Form()] = None,
+        client_id: Annotated[str | None, Form()] = None,
+        scope: Annotated[str | None, Form()] = None,
+        resource: Annotated[str | None, Form()] = None,
+        audience: Annotated[str | None, Form()] = None,
+        subject_token: Annotated[str | None, Form()] = None,
+        subject_token_type: Annotated[str | None, Form()] = None,
+        actor_token: Annotated[str | None, Form()] = None,
+        actor_token_type: Annotated[str | None, Form()] = None,
+        requested_token_type: Annotated[str | None, Form()] = None,
+        delegation_assertion: Annotated[str | None, Form()] = None,
+    ) -> JSONResponse:
+        """Issue an access token, directly or by delegation.
+
+        Authentication runs before the grant check: an unauthenticated caller
+        must not be able to learn which grants exist by probing.
+        """
+        client = _authenticate(client_assertion, client_assertion_type, client_id)
+
+        if grant_type == TOKEN_EXCHANGE_GRANT:
+            return _exchange(
+                actor=client,
+                subject_token=subject_token,
+                subject_token_type=subject_token_type,
+                actor_token=actor_token,
+                actor_token_type=actor_token_type,
+                requested_token_type=requested_token_type,
+                scope=scope,
+                resource=resource,
+                audience=audience,
+                delegation_assertion=delegation_assertion,
+            )
+
+        if grant_type != CLIENT_CREDENTIALS_GRANT:
+            raise UnsupportedGrantType(grant_type or "")
+
+        granted = resolve_scope(client, scope)
+        audience = resolve_audience(settings, resource)
+        access_token, record = issue_access_token(
+            settings=settings,
+            keystore=keystore,
+            store=token_store,
+            client=client,
+            scope=granted,
+            audience=audience,
+        )
+        audit.info(
+            "token_issued client_id=%s jti=%s aud=%s scope=%s",
+            record.client_id,
+            record.jti,
+            record.audience,
+            " ".join(sorted(record.scope)),
+        )
+
+        body: dict[str, object] = {
+            "access_token": access_token,
+            "token_type": "Bearer",
+            "expires_in": settings.access_token_ttl_seconds,
+        }
+        if record.scope:
+            body["scope"] = " ".join(sorted(record.scope))
+        # RFC 6749 §5.1: token responses must not be cached.
+        return JSONResponse(body, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
+
+    def _exchange(
+        *,
+        actor,
+        subject_token: str | None,
+        subject_token_type: str | None,
+        actor_token: str | None,
+        actor_token_type: str | None,
+        requested_token_type: str | None,
+        scope: str | None,
+        resource: str | None,
+        audience: str | None,
+        delegation_assertion: str | None = None,
+    ) -> JSONResponse:
+        """RFC 8693 token exchange, delegation only."""
+        now = datetime.now(UTC)
+        request = validate_exchange(
+            actor=actor,
+            subject_token=subject_token,
+            subject_token_type=subject_token_type,
+            actor_token=actor_token,
+            actor_token_type=actor_token_type,
+            requested_token_type=requested_token_type,
+            scope=scope,
+            resource=resource,
+            audience=audience,
+            settings=settings,
+            keystore=keystore,
+            store=token_store,
+            registry=registry,
+            now=now,
+            delegation_assertion=delegation_assertion,
+            jti_cache=jti_cache,
+            assertion_store=assertion_store,
+        )
+        if request.assertion is not None and request.chain_hash is not None:
+            # Appended only once the hop has verified, so the store holds
+            # evidence rather than attempts.
+            assertion_store.record(request.chain_hash, request.assertion)
+        access_token, record = issue_exchanged_token(
+            settings=settings,
+            keystore=keystore,
+            store=token_store,
+            subject=request.subject,
+            actor_client_id=request.actor.client_id,
+            act_chain=request.act_chain,
+            scope=request.scope,
+            audience=request.audience,
+            chain_hash=request.chain_hash,
+            depth_limit=request.depth_limit,
+            now=now,
+        )
+        audit.info(
+            "token_exchanged actor=%s subject=%s jti=%s from_jti=%s depth=%d aud=%s scope=%s",
+            record.client_id,
+            record.subject,
+            record.jti,
+            request.subject.jti,
+            request.depth,
+            record.audience,
+            " ".join(sorted(record.scope)),
+        )
+        if record.chain_hash:
+            audit.info(
+                "chain_linked jti=%s chain_hash=%s delegator=%s",
+                record.jti,
+                record.chain_hash,
+                request.assertion.delegator if request.assertion else "-",
+            )
+
+        body: dict[str, object] = {
+            "access_token": access_token,
+            # RFC 8693 §2.2.1 makes issued_token_type REQUIRED.
+            "issued_token_type": ACCESS_TOKEN_TYPE,
+            "token_type": "Bearer",
+            "expires_in": max(0, int((record.expires_at - now).total_seconds())),
+        }
+        if record.scope:
+            body["scope"] = " ".join(sorted(record.scope))
+        return JSONResponse(body, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
+
+    @app.post("/introspect")
+    def introspect(
+        token: Annotated[str | None, Form()] = None,
+        token_type_hint: Annotated[str | None, Form()] = None,
+        client_assertion: Annotated[str | None, Form()] = None,
+        client_assertion_type: Annotated[str | None, Form()] = None,
+        client_id: Annotated[str | None, Form()] = None,
+    ) -> JSONResponse:
+        """RFC 7662 introspection, restricted to the token's own client.
+
+        A client that is neither the token's owner nor explicitly allowed to
+        introspect gets ``{"active": false}`` rather than an error. RFC 7662 §4
+        is explicit that a richer answer turns this endpoint into an oracle for
+        guessing other clients' tokens.
+        """
+        caller = _authenticate(client_assertion, client_assertion_type, client_id)
+
+        record = lookup_token(token or "", settings=settings, keystore=keystore, store=token_store)
+        if record is not None and not (
+            record.client_id == caller.client_id or caller.may_introspect
+        ):
+            audit.info(
+                "introspection_denied caller=%s owner=%s", caller.client_id, record.client_id
+            )
+            record = None
+
+        return JSONResponse(
+            introspection_response(record, settings=settings, store=token_store),
+            headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+        )
+
+    @app.post("/revoke")
+    def revoke(
+        token: Annotated[str | None, Form()] = None,
+        token_type_hint: Annotated[str | None, Form()] = None,
+        client_assertion: Annotated[str | None, Form()] = None,
+        client_assertion_type: Annotated[str | None, Form()] = None,
+        client_id: Annotated[str | None, Form()] = None,
+    ) -> Response:
+        """RFC 7009 revocation.
+
+        Always answers 200, including for an unknown token or one belonging to
+        another client: RFC 7009 §2.2 requires it for an invalid token, and
+        answering differently for someone else's token would confirm that it
+        exists.
+        """
+        caller = _authenticate(client_assertion, client_assertion_type, client_id)
+
+        # token_type_hint is only a hint. RFC 7009 §2.1 requires the server to
+        # extend its search beyond it rather than refuse, so a stock client that
+        # always sends "refresh_token" can still revoke its access token.
+        if token_type_hint is not None and token_type_hint not in SUPPORTED_TOKEN_TYPE_HINTS:
+            audit.info("revocation_hint_ignored hint=%s", repr(token_type_hint[:32]))
+
+        record = lookup_token(token or "", settings=settings, keystore=keystore, store=token_store)
+        if record is not None and record.client_id == caller.client_id:
+            if token_store.revoke(record.jti):
+                audit.info("token_revoked client_id=%s jti=%s", caller.client_id, record.jti)
+        elif record is not None:
+            audit.info("revocation_denied caller=%s owner=%s", caller.client_id, record.client_id)
+
+        return Response(status_code=200, headers={"Cache-Control": "no-store"})
+
+    @app.get("/healthz")
+    def healthz(response: Response) -> dict[str, str | int]:
+        response.headers["Cache-Control"] = "no-store"
+        now = datetime.now(UTC)
+        token_store.purge(now)
+        return {
+            "status": "ok",
+            "active_kid": keystore.active().kid,
+            "published_keys": len(keystore.published(now)),
+            "registered_clients": len(registry),
+            "live_tokens": len(token_store),
+            "recorded_hops": len(assertion_store),
+        }
+
+    logger.info(
+        "STS ready: issuer=%s alg=%s active_kid=%s clients=%d audiences=%d pid=%s",
+        settings.issuer,
+        keystore.alg,
+        keystore.active().kid,
+        len(registry),
+        len(settings.resource_audiences),
+        os.getpid(),
+    )
+    return app
+
+
+def _default_app() -> FastAPI:
+    _warn_if_multiprocess()
+    return create_app()
+
+
+app = _default_app()
+
+
+__all__ = [
+    "CLIENT_CREDENTIALS_GRANT",
+    "METADATA_PATH",
+    "SUPPORTED_GRANT_TYPES",
+    "TOKEN_EXCHANGE_GRANT",
+    "app",
+    "create_app",
+]

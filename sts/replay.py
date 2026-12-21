@@ -1,0 +1,171 @@
+"""Replay protection for client assertions (RFC 7523 §3, item 7).
+
+RFC 7523 requires the authorization server to reject a reused ``jti`` within the
+assertion's validity window, but leaves the mechanism to the implementer.
+
+Three decisions worth defending
+-------------------------------
+**The retention window is wider than the assertion's own ``exp``.** The caller
+passes ``retain_until``, not ``exp``. Because ``exp`` is validated with a clock
+skew tolerance, an assertion stays *acceptable* for ``skew`` seconds after it
+expires; retaining the ``jti`` only until ``exp`` therefore left a window in which
+the same assertion could be replayed without limit. The caller must pass
+``exp + skew``.
+
+**Per-client quota.** The cache is shared, so without a quota one noisy or
+compromised client can fill it and — because the cache fails closed — lock every
+other client out. Each client gets a slice, and exhausting it affects only that
+client.
+
+**Fail closed.** If an entry cannot be recorded, authentication is refused rather
+than allowed through unchecked. An authorization server that silently stops
+detecting replays is worse than one that rejects a client.
+
+In memory, single process: consistent with the signing keys. A restart inside an
+assertion's lifetime allows one replay of each assertion issued before it. That
+gap is recorded in ``docs/threat-model.md`` and is part of why the server refuses
+to run with more than one worker.
+"""
+
+from __future__ import annotations
+
+import threading
+from collections import defaultdict
+from datetime import UTC, datetime
+
+#: Upper bound on tracked assertions across all clients.
+DEFAULT_MAX_ENTRIES = 50_000
+
+#: Upper bound per client, so one client cannot exhaust the shared cache.
+#: At a 300-second window this allows ~6 assertions/second sustained.
+DEFAULT_MAX_ENTRIES_PER_CLIENT = 2_000
+
+#: Longest ``jti`` accepted. A jti is a nonce; megabyte nonces are an attack on
+#: the cache's memory, not a legitimate use.
+MAX_JTI_LENGTH = 128
+
+
+class ReplayCacheFull(RuntimeError):
+    """An entry could not be recorded, so replay cannot be ruled out."""
+
+
+class JtiCache:
+    """Remembers ``(client_id, jti)`` pairs for the whole window in which the
+    corresponding assertion would still be accepted."""
+
+    def __init__(
+        self,
+        max_entries: int = DEFAULT_MAX_ENTRIES,
+        max_entries_per_client: int = DEFAULT_MAX_ENTRIES_PER_CLIENT,
+    ) -> None:
+        if max_entries < 1:
+            raise ValueError("max_entries must be at least 1")
+        if max_entries_per_client < 1:
+            raise ValueError("max_entries_per_client must be at least 1")
+        self._max_entries = max_entries
+        self._max_per_client = min(max_entries_per_client, max_entries)
+        self._seen: dict[tuple[str, str], datetime] = {}
+        self._per_client: dict[str, int] = defaultdict(int)
+        self._lock = threading.Lock()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._seen)
+
+    @property
+    def max_entries(self) -> int:
+        return self._max_entries
+
+    @property
+    def max_entries_per_client(self) -> int:
+        return self._max_per_client
+
+    def count_for(self, client_id: str) -> int:
+        with self._lock:
+            return self._per_client.get(client_id, 0)
+
+    def purge(self, now: datetime | None = None) -> int:
+        """Drop entries whose retention window has closed."""
+        now = _require_aware(now)
+        with self._lock:
+            return self._purge_locked(now)
+
+    def _purge_locked(self, now: datetime) -> int:
+        stale = [key for key, retain_until in self._seen.items() if retain_until <= now]
+        for key in stale:
+            del self._seen[key]
+            client_id = key[0]
+            remaining = self._per_client.get(client_id, 1) - 1
+            if remaining > 0:
+                self._per_client[client_id] = remaining
+            else:
+                self._per_client.pop(client_id, None)
+        return len(stale)
+
+    def claim(
+        self,
+        client_id: str,
+        jti: str,
+        retain_until: datetime,
+        now: datetime | None = None,
+    ) -> bool:
+        """Record a ``jti``, or report that it is already in use.
+
+        ``retain_until`` must be the last instant at which the assertion would
+        still be accepted -- that is ``exp + clock_skew``, not ``exp``.
+
+        Returns ``True`` on first use, ``False`` if this ``(client_id, jti)`` is
+        still being tracked. Raises :class:`ReplayCacheFull` when the entry cannot
+        be recorded, so the caller refuses rather than proceeding unprotected.
+        """
+        if not client_id or not jti:
+            raise ValueError("client_id and jti are both required")
+        if len(jti) > MAX_JTI_LENGTH:
+            raise ValueError(f"jti exceeds {MAX_JTI_LENGTH} characters")
+        now = _require_aware(now)
+        retain_until = _require_aware(retain_until, "retain_until")
+
+        key = (client_id, jti)
+        with self._lock:
+            existing = self._seen.get(key)
+            if existing is not None:
+                if existing > now:
+                    return False
+                # The retention window has closed; this jti may be used again.
+                del self._seen[key]
+                remaining = self._per_client.get(client_id, 1) - 1
+                if remaining > 0:
+                    self._per_client[client_id] = remaining
+                else:
+                    self._per_client.pop(client_id, None)
+
+            if (
+                len(self._seen) >= self._max_entries
+                or self._per_client.get(client_id, 0) >= self._max_per_client
+            ):
+                self._purge_locked(now)
+
+            if self._per_client.get(client_id, 0) >= self._max_per_client:
+                raise ReplayCacheFull(
+                    f"client {client_id!r} holds {self._per_client.get(client_id, 0)} "
+                    f"unexpired assertions (per-client limit {self._max_per_client}); "
+                    "refusing to authenticate without replay protection"
+                )
+            if len(self._seen) >= self._max_entries:
+                raise ReplayCacheFull(
+                    f"replay cache holds {len(self._seen)} unexpired entries "
+                    f"(limit {self._max_entries}); refusing to authenticate without "
+                    "replay protection"
+                )
+
+            self._seen[key] = retain_until
+            self._per_client[client_id] = self._per_client.get(client_id, 0) + 1
+            return True
+
+
+def _require_aware(value: datetime | None, label: str = "now") -> datetime:
+    if value is None:
+        return datetime.now(UTC)
+    if value.tzinfo is None or value.tzinfo.utcoffset(value) is None:
+        raise ValueError(f"{label} must be timezone-aware; got a naive datetime")
+    return value

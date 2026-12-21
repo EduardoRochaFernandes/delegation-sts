@@ -1,0 +1,441 @@
+"""Access token issuance, introspection and revocation.
+
+Tokens are JWTs following RFC 9068 (the JWT profile for OAuth 2.0 access
+tokens), signed with the STS's active key and verifiable by any resource server
+using only the published JWKS.
+
+Why a token store exists at all
+-------------------------------
+A self-contained JWT needs no server-side state to *verify*. It does need state
+to **revoke** (RFC 7009) and to answer introspection (RFC 7662) truthfully. The
+store holds one small record per issued token until it expires.
+
+That store is bounded, and — applying the lesson from review 0002 before a
+reviewer has to point it out again — bounded **per client as well as globally**,
+so one client cannot exhaust it and take issuance down for everyone. Issuance
+fails closed when a token cannot be recorded: issuing a token that could never
+afterwards be revoked would be worse than refusing.
+"""
+
+from __future__ import annotations
+
+import threading
+import uuid
+from collections import defaultdict
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from joserfc import jwt
+
+from .clients import Client
+from .config import SUPPORTED_SIGNING_ALGS, Settings
+from .errors import InvalidScope, InvalidSubjectToken, InvalidTarget, TemporarilyUnavailable
+from .keystore import KeyStore
+
+#: RFC 9068 §2.1: the media type that distinguishes an access token from any
+#: other JWT. Phase 1b refuses this value in a *client assertion* for exactly
+#: this reason -- without the distinction the two are interchangeable.
+ACCESS_TOKEN_TYP = "at+jwt"  # noqa: S105
+
+#: Defaults, mirroring the replay cache.
+DEFAULT_MAX_TOKENS = 50_000
+DEFAULT_MAX_TOKENS_PER_CLIENT = 2_000
+
+#: RFC 6749 §3.3: a scope token is one or more visible ASCII characters, except
+#: double quote and backslash.
+_FORBIDDEN_SCOPE_CHARS = frozenset('"\\')
+
+
+class TokenStoreFull(RuntimeError):
+    """A token could not be recorded, so it could never be revoked."""
+
+
+@dataclass(frozen=True)
+class IssuedToken:
+    """What the server remembers about a token it issued."""
+
+    jti: str
+    client_id: str
+    subject: str
+    audience: str
+    scope: frozenset[str]
+    issued_at: datetime
+    expires_at: datetime
+    revoked_at: datetime | None = None
+    #: RFC 8693 §4.1 actor chain, most recent actor outermost. ``None`` for a
+    #: token obtained directly rather than through an exchange.
+    act_chain: dict[str, Any] | None = None
+    #: Hash linking this token to the delegation assertion that authorised it and
+    #: to every hop before it. ``None`` for a token obtained directly.
+    chain_hash: str | None = None
+    #: The smallest ``max_depth`` any assertion in this chain permitted. Carried
+    #: forward so a later delegator cannot widen what an earlier one allowed.
+    depth_limit: int | None = None
+    #: The ``jti`` this token was derived from, for a token obtained by exchange.
+    #: Revocation is checked along this link, so revoking a token also withdraws
+    #: everything delegated from it -- without it, revoking the token at the root
+    #: of a chain left every downstream token usable, which would make an
+    #: "auditable chain" one that cannot actually be withdrawn.
+    parent_jti: str | None = None
+
+    def is_active_at(self, now: datetime) -> bool:
+        return self.revoked_at is None and self.expires_at > now
+
+
+class TokenStore:
+    """Bounded, in-memory record of issued tokens."""
+
+    def __init__(
+        self,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+        max_tokens_per_client: int = DEFAULT_MAX_TOKENS_PER_CLIENT,
+    ) -> None:
+        if max_tokens < 1:
+            raise ValueError("max_tokens must be at least 1")
+        if max_tokens_per_client < 1:
+            raise ValueError("max_tokens_per_client must be at least 1")
+        self._max = max_tokens
+        self._max_per_client = min(max_tokens_per_client, max_tokens)
+        self._tokens: dict[str, IssuedToken] = {}
+        self._per_client: dict[str, int] = defaultdict(int)
+        self._lock = threading.Lock()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._tokens)
+
+    @property
+    def max_tokens_per_client(self) -> int:
+        return self._max_per_client
+
+    def count_for(self, client_id: str) -> int:
+        with self._lock:
+            return self._per_client.get(client_id, 0)
+
+    def _purge_locked(self, now: datetime) -> int:
+        stale = [jti for jti, rec in self._tokens.items() if rec.expires_at <= now]
+        for jti in stale:
+            rec = self._tokens.pop(jti)
+            remaining = self._per_client.get(rec.client_id, 1) - 1
+            if remaining > 0:
+                self._per_client[rec.client_id] = remaining
+            else:
+                self._per_client.pop(rec.client_id, None)
+        return len(stale)
+
+    def purge(self, now: datetime | None = None) -> int:
+        now = now or datetime.now(UTC)
+        with self._lock:
+            return self._purge_locked(now)
+
+    def record(self, token: IssuedToken) -> None:
+        with self._lock:
+            if (
+                len(self._tokens) >= self._max
+                or self._per_client.get(token.client_id, 0) >= self._max_per_client
+            ):
+                self._purge_locked(token.issued_at)
+
+            if self._per_client.get(token.client_id, 0) >= self._max_per_client:
+                raise TokenStoreFull(
+                    f"client {token.client_id!r} holds "
+                    f"{self._per_client.get(token.client_id, 0)} unexpired tokens "
+                    f"(per-client limit {self._max_per_client})"
+                )
+            if len(self._tokens) >= self._max:
+                raise TokenStoreFull(
+                    f"token store holds {len(self._tokens)} unexpired tokens (limit {self._max})"
+                )
+            if token.jti in self._tokens:
+                raise TokenStoreFull(f"duplicate jti {token.jti!r}")
+
+            self._tokens[token.jti] = token
+            self._per_client[token.client_id] = self._per_client.get(token.client_id, 0) + 1
+
+    def get(self, jti: str) -> IssuedToken | None:
+        with self._lock:
+            return self._tokens.get(jti)
+
+    def is_active(self, jti: str, now: datetime) -> bool:
+        """Whether this token *and every token it was derived from* is still live.
+
+        A delegated token carries no more authority than the token it came from,
+        so revoking an ancestor withdraws the whole subtree. Fails closed: a
+        missing ancestor counts as inactive.
+        """
+        with self._lock:
+            seen: set[str] = set()
+            current = self._tokens.get(jti)
+            while current is not None:
+                if current.jti in seen:
+                    # Impossible via issuance, but a loop must not hang a request.
+                    return False
+                seen.add(current.jti)
+                if not current.is_active_at(now):
+                    return False
+                if current.parent_jti is None:
+                    return True
+                current = self._tokens.get(current.parent_jti)
+            return False
+
+    def revoke(self, jti: str, now: datetime | None = None) -> bool:
+        """Mark a token revoked. Returns whether anything changed."""
+        now = now or datetime.now(UTC)
+        with self._lock:
+            record_ = self._tokens.get(jti)
+            if record_ is None or record_.revoked_at is not None:
+                return False
+            self._tokens[jti] = replace(record_, revoked_at=now)
+            return True
+
+
+def resolve_scope(client: Client, requested: str | None) -> frozenset[str]:
+    """Narrow the requested scope against what the client is allowed.
+
+    An absent ``scope`` grants everything the client is registered for, which is
+    what RFC 6749 §3.3 permits when the server defines a default.
+    """
+    if requested is None:
+        # RFC 6749 §3.3 permits a server default only when the parameter is
+        # *omitted*. An empty string is a client that computed an empty set, and
+        # answering it with the full entitlement is the opposite of what it asked.
+        return client.allowed_scopes
+    if not requested.strip():
+        raise InvalidScope("scope was supplied but empty; omit it to request the default")
+
+    tokens = requested.split()
+    for token in tokens:
+        if _FORBIDDEN_SCOPE_CHARS & set(token) or not token.isprintable():
+            raise InvalidScope("scope contains characters RFC 6749 s3.3 does not allow")
+
+    granted = set(tokens)
+    unknown = granted - client.allowed_scopes
+    if unknown:
+        # Names the scopes, not the client's full entitlement: a client already
+        # knows what it asked for, and should not learn what else exists.
+        raise InvalidScope(f"scope not permitted for this client: {' '.join(sorted(unknown))}")
+    return frozenset(granted)
+
+
+def resolve_audience(settings: Settings, resource: str | None) -> str:
+    """Pick the token's ``aud`` from the RFC 8707 ``resource`` parameter.
+
+    RFC 9068 requires ``aud``, and a token with an audience the resource server
+    does not recognise is a token that can be replayed at the wrong service. The
+    server therefore refuses to guess.
+    """
+    allowed = tuple(settings.resource_audiences)
+    if not allowed:
+        raise InvalidTarget(
+            "this authorization server has no resource audiences configured, so it "
+            "cannot issue an access token; set STS_RESOURCE_AUDIENCES"
+        )
+    if resource is None:
+        if len(allowed) == 1:
+            return allowed[0]
+        raise InvalidTarget(
+            "the resource parameter is required because this server serves more than "
+            "one resource audience"
+        )
+    if resource not in allowed:
+        raise InvalidTarget("unknown resource")
+    return resource
+
+
+def _sign(
+    *,
+    settings: Settings,
+    keystore: KeyStore,
+    record_: IssuedToken,
+) -> str:
+    """Sign the JWT for an already-recorded token."""
+    # One lock acquisition: kid, alg and key must come from the same instant.
+    signing = keystore.signing_material()
+    claims: dict[str, Any] = {
+        "iss": settings.issuer,
+        "sub": record_.subject,
+        "aud": record_.audience,
+        "client_id": record_.client_id,
+        "iat": int(record_.issued_at.timestamp()),
+        "exp": int(record_.expires_at.timestamp()),
+        "jti": record_.jti,
+    }
+    if record_.scope:
+        claims["scope"] = " ".join(sorted(record_.scope))
+    if record_.act_chain is not None:
+        claims["act"] = record_.act_chain
+    if record_.chain_hash is not None:
+        # Not a standard claim. It lets a resource server hand the verifier an
+        # exact chain to check, instead of trusting this server's summary of it.
+        claims["chain_hash"] = record_.chain_hash
+    return jwt.encode(
+        {"alg": signing.alg, "kid": signing.kid, "typ": ACCESS_TOKEN_TYP},
+        claims,
+        signing.private_key,
+    )
+
+
+def issue_exchanged_token(
+    *,
+    settings: Settings,
+    keystore: KeyStore,
+    store: TokenStore,
+    subject: IssuedToken,
+    actor_client_id: str,
+    act_chain: dict[str, Any],
+    scope: frozenset[str],
+    audience: str,
+    chain_hash: str | None = None,
+    depth_limit: int | None = None,
+    now: datetime | None = None,
+) -> tuple[str, IssuedToken]:
+    """Mint a delegated token: the subject is preserved, the actor is recorded.
+
+    ``sub`` stays the original subject -- that is what makes this delegation and
+    not a fresh token for the actor -- while ``act`` names who is acting. The
+    ``client_id`` is the *acting* client, because that is who authenticated.
+    """
+    now = now or datetime.now(UTC)
+    expires_at = now + timedelta(seconds=settings.access_token_ttl_seconds)
+    # Never outlive the token it was derived from: a chain must not be a way to
+    # extend a credential's life indefinitely.
+    expires_at = min(expires_at, subject.expires_at)
+    if expires_at <= now:
+        raise InvalidSubjectToken("subject_token is not valid")
+
+    record_ = IssuedToken(
+        jti=str(uuid.uuid4()),
+        client_id=actor_client_id,
+        subject=subject.subject,
+        audience=audience,
+        scope=frozenset(scope),
+        issued_at=now,
+        expires_at=expires_at,
+        act_chain=act_chain,
+        chain_hash=chain_hash,
+        depth_limit=depth_limit,
+        parent_jti=subject.jti,
+    )
+    try:
+        store.record(record_)
+    except TokenStoreFull as exc:
+        raise TemporarilyUnavailable("token_store_full") from exc
+
+    return _sign(settings=settings, keystore=keystore, record_=record_), record_
+
+
+def issue_access_token(
+    *,
+    settings: Settings,
+    keystore: KeyStore,
+    store: TokenStore,
+    client: Client,
+    scope: frozenset[str],
+    audience: str,
+    now: datetime | None = None,
+) -> tuple[str, IssuedToken]:
+    """Mint and record an RFC 9068 access token."""
+    now = now or datetime.now(UTC)
+    expires_at = now + timedelta(seconds=settings.access_token_ttl_seconds)
+    jti = str(uuid.uuid4())
+
+    record_ = IssuedToken(
+        jti=jti,
+        client_id=client.client_id,
+        # RFC 9068 §2.2.1: with no resource owner, sub identifies the client.
+        subject=client.client_id,
+        audience=audience,
+        scope=frozenset(scope),
+        issued_at=now,
+        expires_at=expires_at,
+    )
+
+    # Recorded before the token exists on the wire: a token that cannot be
+    # tracked cannot be revoked, and must therefore not be issued.
+    try:
+        store.record(record_)
+    except TokenStoreFull as exc:
+        raise TemporarilyUnavailable("token_store_full") from exc
+
+    return _sign(settings=settings, keystore=keystore, record_=record_), record_
+
+
+def lookup_token(
+    token: str,
+    *,
+    settings: Settings,
+    keystore: KeyStore,
+    store: TokenStore,
+) -> IssuedToken | None:
+    """Resolve a presented token to its record, or ``None``.
+
+    Verifies the signature against the STS's own published keys before trusting
+    any claim in it, then looks the ``jti`` up. A token this server did not sign,
+    or whose record has expired out of the store, resolves to ``None``.
+    """
+    if not token:
+        return None
+
+    # Verified against every key still remembered, not only the published ones.
+    # A key that has left the JWKS -- retired, or evicted by the publication cap
+    # -- still signed the tokens it signed, and those must stay introspectable
+    # and revocable until they expire. Verifying only against published keys made
+    # them silently report inactive while remaining unrevoked.
+    try:
+        decoded = jwt.decode(
+            token,
+            keystore.all_known_key_set(),
+            algorithms=list(SUPPORTED_SIGNING_ALGS),
+        )
+    except Exception:  # noqa: BLE001 - anything unverifiable is simply not ours
+        return None
+
+    # RFC 9068 §2.1: only an access token may be introspected as one. From Phase 3
+    # this server signs other JWTs too, and without this check they would be
+    # interchangeable.
+    if decoded.header.get("typ") != ACCESS_TOKEN_TYP:
+        return None
+
+    claims = decoded.claims
+    if claims.get("iss") != settings.issuer:
+        return None
+    jti = claims.get("jti")
+    if not isinstance(jti, str):
+        return None
+    return store.get(jti)
+
+
+def introspection_response(
+    record_: IssuedToken | None,
+    *,
+    settings: Settings,
+    store: TokenStore,
+    now: datetime | None = None,
+) -> dict[str, object]:
+    """Build an RFC 7662 §2.2 response.
+
+    An inactive token yields ``{"active": false}`` and nothing else: RFC 7662 §4
+    warns that any extra detail turns introspection into an oracle.
+    """
+    now = now or datetime.now(UTC)
+    # Checked along the parent chain, not just on this record: a token derived
+    # from a revoked one is not active, whatever its own state says.
+    if record_ is None or not store.is_active(record_.jti, now):
+        return {"active": False}
+    return (
+        {
+            "active": True,
+            "scope": " ".join(sorted(record_.scope)),
+            "client_id": record_.client_id,
+            "token_type": "Bearer",  # noqa: S106
+            "exp": int(record_.expires_at.timestamp()),
+            "iat": int(record_.issued_at.timestamp()),
+            "sub": record_.subject,
+            "aud": record_.audience,
+            "iss": settings.issuer,
+            "jti": record_.jti,
+        }
+        | ({"act": record_.act_chain} if record_.act_chain is not None else {})
+        | ({"chain_hash": record_.chain_hash} if record_.chain_hash is not None else {})
+    )
