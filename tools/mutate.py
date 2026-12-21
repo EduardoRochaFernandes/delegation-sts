@@ -65,8 +65,9 @@ MUTATIONS: dict[str, list[Mutation]] = {
         Mutation(
             "bundle-keys-not-trusted",
             VERIFIER,
-            "    entry = trusted_keys.get(client_id)",
-            '    entry = trusted_keys.get(client_id) or {"keys": []}',
+            "        _verify(bundle, trusted_keys, expected_issuer, as_of, result)",
+            '        _verify(bundle, bundle.get("client_keys") or trusted_keys,'
+            " expected_issuer, as_of, result)",
         ),
         Mutation(
             "issuer-check",
@@ -147,7 +148,14 @@ MUTATIONS: dict[str, list[Mutation]] = {
             "            if False:",
         ),
         Mutation(
-            "max-depth-sanity", VERIFIER, "            if raw_depth < 1:", "            if False:"
+            "max-depth-sanity",
+            VERIFIER,
+            "            if raw_depth < 1:",
+            "            if False:",
+            equivalent=(
+                "paired with depth-ceiling: max_depth below 1 makes the ceiling 0, so the ceiling "
+                "check refuses the hop anyway."
+            ),
         ),
         Mutation(
             "chain-hash-recompute",
@@ -193,18 +201,32 @@ MUTATIONS: dict[str, list[Mutation]] = {
             DELEGATION,
             "    if alg not in SUPPORTED_SIGNING_ALGS:",
             "    if False:",
+            equivalent=(
+                "jwt.decode is called with algorithms=[alg] from the same header, so an "
+                "unsupported algorithm is refused there instead - different reason_code, same "
+                "outcome."
+            ),
         ),
         Mutation(
             "dlg-kid-required",
             DELEGATION,
             "    if not isinstance(kid, str) or not kid:",
             "    if False:",
+            equivalent=(
+                "a missing kid matches no registered key, so the lookup below refuses it as "
+                "delegation_kid_unknown."
+            ),
         ),
         Mutation(
             "dlg-expected-delegator",
             DELEGATION,
             "    if issuer != expected_delegator:",
             "    if False:",
+            equivalent=(
+                "paired with dlg-claims-tampered, which re-checks iss against expected_delegator "
+                "on the verified payload. Removing both fails 2 tests; removing either alone "
+                "changes nothing."
+            ),
         ),
         Mutation(
             "dlg-delegator-active",
@@ -229,6 +251,7 @@ MUTATIONS: dict[str, list[Mutation]] = {
             DELEGATION,
             '    if verified.get("iss") != expected_delegator:',
             "    if False:",
+            equivalent=("paired with dlg-expected-delegator; see that entry."),
         ),
         Mutation("dlg-audience", DELEGATION, "    if not aud_values & accepted:", "    if False:"),
         Mutation(
@@ -262,6 +285,11 @@ MUTATIONS: dict[str, list[Mutation]] = {
             DELEGATION,
             "    if expires_at > now + MAX_DELEGATION_LIFETIME + skew:",
             "    if False:",
+            equivalent=(
+                "iat is mandatory here, and the iat-future and exp-minus-iat checks together "
+                "already imply exp <= now + skew + MAX. Demonstrated: with this removed, an "
+                "assertion long enough to trip it is refused as iat_invalid instead."
+            ),
         ),
         Mutation("dlg-iat-future", DELEGATION, "    if issued_at > now + skew:", "    if False:"),
         Mutation(

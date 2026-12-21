@@ -359,3 +359,107 @@ def test_check_garbage_assertions_do_not_crash(assertion) -> None:
     result = _verify(bundle, trusted)
 
     assert result.ok is False
+
+
+def test_check_the_depth_ceiling_with_a_real_chain() -> None:
+    """Mutation killed: dropping `depth > depth_ceiling`.
+
+    The earlier depth test used `max_depth=0`, which the sanity check refuses
+    first, so the ceiling itself was never reached. This builds a genuine
+    two-hop chain whose first assertion permits only one hop.
+    """
+    agent = Signer(SUBJECT)
+    first = Signer("one")
+    second = Signer("two")
+
+    hop1 = _assertion(agent, to="one", scope="read", max_depth=1)
+    chain1 = _link_hash(None, hop1)
+    hop2 = _assertion(first, to="two", scope="read", parent_hash=chain1, max_depth=5)
+    chain2 = _link_hash(chain1, hop2)
+
+    issued = datetime.now(UTC)
+    stamp = issued.isoformat()
+    expires = (issued + timedelta(seconds=300)).isoformat()
+
+    def record(jti, parent, client, act, chain, assertion):
+        return {
+            "jti": jti,
+            "parent_jti": parent,
+            "client_id": client,
+            "subject": SUBJECT,
+            "audience": R2,
+            "scope": ["read"],
+            "act": act,
+            "chain_hash": chain,
+            "assertion": assertion,
+            "issued_at": stamp,
+            "expires_at": expires,
+            "revoked_at": None,
+        }
+
+    bundle = {
+        "version": 1,
+        "issuer": ISSUER,
+        "subject_jti": "h2",
+        "hops": [
+            record("h2", "h1", "two", {"sub": "two", "act": {"sub": "one"}}, chain2, hop2),
+            record("h1", "root", "one", {"sub": "one"}, chain1, hop1),
+            record("root", None, SUBJECT, None, None, None),
+        ],
+        "client_keys": {},
+    }
+    trusted = {SUBJECT: agent.jwks(), "one": first.jwks(), "two": second.jwks()}
+
+    result = verify_bundle(bundle, trusted_keys=trusted)
+
+    assert result.ok is False
+    assert any("hops deep" in f or "permitted by" in f for f in result.failures), result.failures
+
+
+def test_the_same_chain_verifies_when_the_cap_allows_it() -> None:
+    """The control for the test above: only the cap should be refusing it."""
+    agent = Signer(SUBJECT)
+    first = Signer("one")
+    second = Signer("two")
+
+    hop1 = _assertion(agent, to="one", scope="read", max_depth=5)
+    chain1 = _link_hash(None, hop1)
+    hop2 = _assertion(first, to="two", scope="read", parent_hash=chain1, max_depth=5)
+    chain2 = _link_hash(chain1, hop2)
+
+    issued = datetime.now(UTC)
+    stamp = issued.isoformat()
+    expires = (issued + timedelta(seconds=300)).isoformat()
+
+    def record(jti, parent, client, act, chain, assertion):
+        return {
+            "jti": jti,
+            "parent_jti": parent,
+            "client_id": client,
+            "subject": SUBJECT,
+            "audience": R2,
+            "scope": ["read"],
+            "act": act,
+            "chain_hash": chain,
+            "assertion": assertion,
+            "issued_at": stamp,
+            "expires_at": expires,
+            "revoked_at": None,
+        }
+
+    bundle = {
+        "version": 1,
+        "issuer": ISSUER,
+        "subject_jti": "h2",
+        "hops": [
+            record("h2", "h1", "two", {"sub": "two", "act": {"sub": "one"}}, chain2, hop2),
+            record("h1", "root", "one", {"sub": "one"}, chain1, hop1),
+            record("root", None, SUBJECT, None, None, None),
+        ],
+        "client_keys": {},
+    }
+    trusted = {SUBJECT: agent.jwks(), "one": first.jwks(), "two": second.jwks()}
+
+    result = verify_bundle(bundle, trusted_keys=trusted)
+
+    assert result.ok is True, result.failures
