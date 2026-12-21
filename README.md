@@ -2,21 +2,15 @@
 
 A Security Token Service for **non-human identities**, with a delegation chain an auditor can verify.
 
-> **Status:** Phase 4 in progress — hop proofs work; **the offline verifier does
-> not yet deliver the claim it was built for.** Review 0005 demonstrated two
-> defects, both reproduced:
+> **Status:** phases 1–4 complete. Each hop of a delegation chain is signed by
+> the party that authorised it, the chain is hash-linked, and `verifier/`
+> recomputes the whole thing offline — with keys the auditor supplies, not keys
+> from the bundle.
 >
-> 1. The verifier read the public keys **out of the bundle it was checking**, so
->    anyone could fabricate a bundle with their own keys and get a PASS. A forged
->    chain certifying `admin delete` for an invented client verified cleanly, with
->    no STS involved at all.
-> 2. A *genuine* chain stopped verifying once its assertions expired — minutes
->    later — because the verifier enforced `exp` against the wall clock. Real
->    audits failed; forged ones passed.
->
-> Being fixed now. Until then, **do not describe the chain as independently
-> verifiable.** See [ADR 0007](docs/adr/0007-hop-proofs.md) and
-> [review 0005](docs/reviews/0005-phase-4.md).
+> **Read [ADR 0007](docs/adr/0007-hop-proofs.md) before describing what it
+> proves.** In short: tampering is *detectable*, not impossible; tokens are
+> bearer tokens with no sender constraint; and `dlg+jwt` is this project's own
+> mechanism, not a standard.
 >
 > It will not issue anything until `STS_RESOURCE_AUDIENCES` is set — see
 > [ADR 0004](docs/adr/0004-token-audience.md) for why it refuses to guess an
@@ -34,9 +28,9 @@ RFC 8693 (OAuth 2.0 Token Exchange) lets a token record that agent *B* is acting
 
 That gap is live in practice. Keycloak's token-exchange delegation is marked experimental, and [issue #50690](https://github.com/keycloak/keycloak/issues/50690) asks exactly what an auditor can establish after a delegated exchange. It has no answer.
 
-> ⚠️ **Phase 0 is not finished.** The paragraph above is drafted from secondary sources.
-> Rewrite it in your own words from RFC 8693 §1.1 and §4.1 directly, and replace this
-> notice. See [`docs/spec-notes.md`](docs/spec-notes.md).
+What RFC 8693 §4.1 does and does not establish is written out in
+[docs/spec-notes.md](docs/spec-notes.md); the requirement this addresses, and the
+ones it does not, are mapped in [docs/requirements.md](docs/requirements.md).
 
 ## What this is
 
@@ -64,7 +58,7 @@ It is also **not a replacement for Keycloak, Hydra or Authentik.** It is a focus
 | RFC 7009 — Revocation | Phase 2 ✅ |
 | RFC 8707 — Resource indicators (single `resource`) | Phase 2 ✅ |
 | RFC 8693 — Token Exchange (delegation only) | Phase 3 ✅ |
-| Signed hop assertions, scope attenuation, hash-linked chain | Phase 4 — partial |
+| Signed hop assertions, scope attenuation, hash-linked chain | Phase 4 ✅ |
 
 ## The demo
 
@@ -76,9 +70,11 @@ Builds a three-hop chain, verifies the evidence offline, then tampers with one
 stored assertion and verifies again — the second run fails and names the broken
 link. It is covered by a test, because a demo that has rotted is worse than none.
 
-**It currently demonstrates less than it appears to.** Tamper detection is real,
-but until the trust-anchor defect above is fixed the verifier only proves that a
-bundle is internally consistent.
+It runs three cases: a genuine chain verifies, a tampered assertion fails and
+names the broken link, and a bundle forged from scratch with the attacker's own
+key fails for want of a trusted signer. The third exists because an earlier
+version of the verifier accepted exactly that — see
+[review 0005](docs/reviews/0005-phase-4.md).
 
 ## Running it
 
@@ -107,5 +103,7 @@ sts/         the authorization server
 verifier/    offline chain verifier (Phase 4)
 demo/        agent + resource server for the demo (Phase 5)
 docs/adr/    architecture decision records
+docs/reviews/ what each review pass found, and what was accepted rather than fixed
+tools/       mutation harness
 tests/       unit | negative | interop | differential
 ```
