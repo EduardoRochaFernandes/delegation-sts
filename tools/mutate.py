@@ -361,14 +361,37 @@ TEST_PATHS: dict[str, list[str]] = {
 
 
 def _dirty() -> list[str]:
-    result = subprocess.run(  # noqa: S603, S607 - fixed argv, no shell, no user input
+    """Paths with real changes, ignoring line endings.
+
+    On Windows with `eol=lf` in .gitattributes, writing a file from Python marks
+    it modified even when the content is identical, so a plain `git status`
+    reported the tree dirty after every edit and the harness refused to start.
+    """
+    status = subprocess.run(  # noqa: S603 - fixed argv, no shell, no user input
         [GIT, "status", "--porcelain"],
         cwd=ROOT,
         capture_output=True,
         text=True,
         check=False,
     )
-    return [line for line in result.stdout.splitlines() if line.strip()]
+    changed = []
+    for line in status.stdout.splitlines():
+        if not line.strip():
+            continue
+        path = line[3:].strip().strip('"')
+        if line.startswith("??"):
+            changed.append(line)
+            continue
+        diff = subprocess.run(  # noqa: S603
+            [GIT, "diff", "--quiet", "--ignore-cr-at-eol", "--", path],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if diff.returncode != 0:
+            changed.append(line)
+    return changed
 
 
 def run(targets: list[str], *, allow_dirty: bool) -> int:
