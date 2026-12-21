@@ -20,6 +20,7 @@ Two rules this harness enforces, both learned the hard way:
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import subprocess
 import sys
@@ -28,7 +29,15 @@ from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-PYTHON = ROOT / ".venv" / "Scripts" / "python.exe"
+#: Seconds a single mutated test run may take before it is treated as a timeout.
+#: A hung run must not stall the whole battery: it has happened twice in this
+#: project, once for 21 minutes. A timeout is reported as a survivor, because an
+#: unfinished run proves nothing.
+RUN_TIMEOUT_SECONDS = 180
+
+#: The interpreter used to run the tests. A local checkout has a .venv; a CI
+#: runner does not, so STS_MUTATE_PYTHON overrides it.
+PYTHON = Path(os.environ.get("STS_MUTATE_PYTHON") or ROOT / ".venv" / "Scripts" / "python.exe")
 #: Absolute path so the harness never resolves `git` from a mutable PATH.
 GIT = shutil.which("git") or "git"
 
@@ -346,7 +355,7 @@ def run(targets: list[str], *, allow_dirty: bool) -> int:
         for target in targets:
             mutations = MUTATIONS[target]
             tests = TEST_PATHS[target]
-            print(f"\n=== {target} ({len(mutations)} mutations) ===")
+            print(f"\n=== {target} ({len(mutations)} mutations) ===", flush=True)
 
             touched = {m.path for m in mutations}
             for rel in touched:
@@ -357,22 +366,41 @@ def run(targets: list[str], *, allow_dirty: bool) -> int:
                 source_path = ROOT / mutation.path
                 original = (backup_dir / Path(mutation.path).name).read_text(encoding="utf-8")
                 if mutation.old not in original:
-                    print(f"  {mutation.name:28} STRING NOT FOUND - mutation is stale")
+                    print(
+                        f"  {mutation.name:28} STRING NOT FOUND - mutation is stale",
+                        flush=True,
+                    )
                     survivors.append(f"{target}/{mutation.name} (stale)")
                     continue
                 source_path.write_text(
                     original.replace(mutation.old, mutation.new, 1), encoding="utf-8"
                 )
-                proc = subprocess.run(  # noqa: S603 - fixed argv from this file only
-                    [str(PYTHON), "-m", "pytest", *tests, "-q", "-p", "no:cacheprovider"],
-                    cwd=ROOT,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
+                try:
+                    proc = subprocess.run(  # noqa: S603 - fixed argv from this file only
+                        [
+                            str(PYTHON),
+                            "-m",
+                            "pytest",
+                            *tests,
+                            "-q",
+                            "-p",
+                            "no:cacheprovider",
+                            f"--timeout={RUN_TIMEOUT_SECONDS // 2}",
+                        ],
+                        cwd=ROOT,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        timeout=RUN_TIMEOUT_SECONDS,
+                    )
+                except subprocess.TimeoutExpired:
+                    print(f"  {mutation.name:28} TIMED OUT after {RUN_TIMEOUT_SECONDS}s")
+                    survivors.append(f"{target}/{mutation.name} (timeout)")
+                    source_path.write_text(original, encoding="utf-8")
+                    continue
                 failed = sum(1 for line in proc.stdout.splitlines() if line.startswith("FAILED"))
                 status = f"{failed} killed" if failed else "SURVIVED"
-                print(f"  {mutation.name:28} {status}")
+                print(f"  {mutation.name:28} {status}", flush=True)
                 if not failed:
                     survivors.append(f"{target}/{mutation.name}")
                 source_path.write_text(original, encoding="utf-8")

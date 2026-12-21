@@ -1,40 +1,119 @@
 # Prior art
 
-**Status: draft, assembled from research on 2026-12-19. Not yet verified by reading the primary sources.**
-Phase 0 requires you to confirm or correct every row below. The honest conclusion
-matters more than the favourable one: if the contribution already exists, change
-the contribution.
+The question this document exists to answer is the uncomfortable one:
 
-## Things that solve a nearby problem
+> Macaroons and biscuit tokens already do attenuation and offline verification of
+> a credential chain. Why implement this inside OAuth 2.0 instead of using them?
 
-| Project | What it does | How this differs — *to verify* |
+Answering it badly — or not at all — is the fastest way to lose an argument with
+someone who knows this field.
+
+## The short answer
+
+**Attenuation and provenance are different problems, and the existing schemes
+solve the first one.**
+
+In macaroons and in biscuit, the **holder** narrows its own credential and passes
+it on. The scheme guarantees that authority only ever shrinks. What it does not
+say is *who* the next holder is: anyone who receives the token can attenuate it
+further, and the credential carries no statement of the form "A authorised B".
+
+This project needs the second statement. The auditor's question from Keycloak
+issue [#50690](https://github.com/keycloak/keycloak/issues/50690) is not "could
+this authority have grown" — attenuation already answers that. It is "**who
+authorised whom**, and can you show me". That requires each hop to name its
+delegatee and be signed by the delegating party, which is a different mechanism
+from caveat attenuation.
+
+The IETF gap analysis separates exactly these two concerns:
+
+- **R10** — *Delegation MUST Support Least-Privilege and Authority Attenuation
+  Analysis*: what macaroons and biscuit do.
+- **R12** — *Delegation Provenance Requirements MUST Be Defined*: "the metadata
+  detailing the chain of custody of the authorization artifact itself across
+  distinct actors ... and the history of successive actors across delegation
+  operations, together with the integrity, verification, and traversal
+  procedures applicable to that history."
+
+The draft marks **5 of R12's 7 sub-requirements as RFC gaps**. That is the gap
+this project implements, and it is not the gap macaroons fill.
+
+Source: *Delegation for Agentic AI in OAuth-Based Architectures: Requirements and
+Gap Analysis*, `draft-cea-list-vaultys-oauth-agent-deleg-reqs-gaps-00`,
+<https://www.ietf.org/archive/id/draft-cea-list-vaultys-oauth-agent-deleg-reqs-gaps-00.html>
+(read 2026-12-21).
+
+## The second answer: deployability
+
+Even where the mechanisms overlap, neither macaroons nor biscuit is deployable
+into the estates this project targets. A resource server behind Entra ID, or a
+Keycloak realm, validates JWTs against a published JWKS. It does not speak
+macaroon, and adding that means changing every resource server. Everything here —
+`at+jwt` access tokens, `dlg+jwt` assertions, JWKS distribution, introspection —
+is already in the path those deployments run.
+
+That is an engineering argument, not a cryptographic one, and it should be
+presented as such.
+
+## Comparison
+
+| | Macaroons | Biscuit | This project |
+|---|---|---|---|
+| What narrows authority | Holder adds caveats | Holder attenuates offline | Delegator states the scope it grants |
+| Who the next holder is | Not named | Not named | **Named in the assertion and bound to it** |
+| Chain of custody between parties | Not represented | Not represented | **The `act` chain plus hash-linked assertions** |
+| Offline verification | Requires the root key (see below) | Public key | Public key, auditor-supplied |
+| Deployable into a JWT estate | No | No | Yes |
+
+### Claims in that table that still need checking against the primary sources
+
+Marked honestly rather than asserted:
+
+- **Macaroon verification requires the target service's root HMAC key.** This is
+  the author's understanding of Birgisson et al. (NDSS 2014), and it is the
+  reason third-party caveats need discharge macaroons — but the paper has not
+  been read end to end for this document. If it is wrong, the "offline
+  verification" row is wrong.
+- **Biscuit uses public-key signatures so a third party can verify without a
+  shared secret.** Same status: understood, not verified from the specification.
+  `biscuitsec.org/docs/reference/specifications/` returned 404 when this was
+  written; find the current URL before citing it.
+- Whether either scheme has an extension that *does* name the next holder. If one
+  does, the "short answer" above needs revising, not defending.
+
+**Do not present the table as settled.** Read the macaroons paper and the biscuit
+specification, then delete this subsection and state the rows as facts — or
+correct them.
+
+## Other things in the neighbourhood
+
+| Project | What it does | Relationship |
 |---|---|---|
-| **Keycloak** (token exchange) | Full IdP; implements RFC 8693 token exchange, marked **experimental** for delegation | [Issue #50690](https://github.com/keycloak/keycloak/issues/50690) asks what an auditor can establish after a delegated exchange, unanswered. The claim here is that hops are unverifiable, not that exchange is missing. **Verify by performing an exchange and inspecting the token.** |
-| **Ory Hydra** | Certified OAuth2/OIDC server | Check whether it implements RFC 8693 at all, and if so whether hops carry proof |
-| **Authentik / Authelia** | Self-hosted IdPs | Primarily browser flows; confirm token-exchange support |
-| **SPIFFE / SPIRE** | Workload identity, short-lived SVIDs, attestation-based issuance | Solves *how a workload proves what it is*. This project is about *who authorised a workload to act for whom*. These are complementary, not competing — but check whether SPIRE's delegated identity API already covers the chain |
-| **Macaroons** (Google, 2014) | Bearer credentials with cryptographically enforced **caveat attenuation** | **This is the closest conceptual prior art to mechanism 2 (scope attenuation) and arguably to mechanism 3.** Read the paper before claiming novelty |
-| **Biscuit tokens** | Attenuable, offline-verifiable tokens with a Datalog policy language | Same warning as macaroons: offline verification of an attenuated chain is exactly biscuit's design goal. Be ready to explain why you are doing it inside OAuth/JWT instead |
-| **Entra Agent ID / Agent 365** | Registers and governs Microsoft-platform agents; sponsors, expiry, access packages | Product-level governance inside one vendor's tenant, not a protocol mechanism |
-| **`draft-oauth-ai-agents-on-behalf-of-user`** | IETF draft for agents acting on behalf of users | **May already specify a signed-hop mechanism.** If it does, build a reference implementation of it rather than a parallel invention |
+| **Keycloak** | Full IdP; implements RFC 8693, with delegation marked experimental | The motivating gap: issue #50690 asks what an auditor can establish after a delegated exchange, and has no answer. Not yet reproduced locally — Phase 3's differential tests are still skipped pending Docker |
+| **Ory Hydra** | Certified OAuth2/OIDC server | Whether it implements RFC 8693, and whether hops carry proof, is **unchecked** |
+| **SPIFFE / SPIRE** | Workload identity, short-lived SVIDs, attestation-based issuance | Answers *how a workload proves what it is*. This answers *who authorised it to act for whom*. Complementary. SPIRE's delegated identity API has **not** been examined and may overlap more than assumed |
+| **Entra Agent ID / Agent 365** | Registers and governs Microsoft-platform agents; sponsors, expiry, access packages | Product-level governance inside one vendor's tenant, not a protocol mechanism. Does not produce an artefact a third party can verify |
+| **`draft-oauth-ai-agents-on-behalf-of-user`** | IETF draft: extends the authorization code flow so a **user** can consent to an agent acting for them | **Solves a different problem.** It is front-channel and user-consent-driven; this project is back-channel, machine-to-machine, with no user present. It introduces `requested_actor` and `actor_token` — **not** signed hop assertions or chain hashing. So this project is not aligned with it, and should not claim to be. Draft-01 states it expires 9 November 2025, so it is also stale |
 
-## The uncomfortable question to answer in Phase 0
+## What this means for how the project is described
 
-> Macaroons and biscuits already do attenuation and offline chain verification.
-> Why implement this as an OAuth 2.0 / RFC 8693 extension instead of using them?
+1. **Never say "standard".** `dlg+jwt` and the `dlg` claim are this project's
+   invention. They are informed by R12 of the gap analysis, not specified by it.
+2. **Never say "novel" either**, until the two unchecked rows above are checked.
+   The honest claim is narrower and still worth making: *a working implementation
+   of delegation provenance inside the OAuth machinery that real deployments
+   already run, in a place the RFCs leave open.*
+3. **Lead with the gap analysis, not with the mechanism.** R12 with five of seven
+   sub-requirements unmet is the justification; the signed assertion is just one
+   way to meet it.
 
-A defensible answer exists — the OAuth ecosystem, resource servers, JWKS
-distribution and audit tooling are what enterprises actually run, and neither
-macaroons nor biscuits are deployable into an Entra or Keycloak estate — but you
-must be able to give it unprompted. An interviewer who knows this field will ask.
+## Remaining checklist
 
-Write that answer here once you have read the macaroons paper.
-
-## Verification checklist
-
-- [ ] Read the macaroons paper; record what it does and does not cover
-- [ ] Read the biscuit specification
-- [ ] Read both IETF drafts in full; record whether either specifies signed hops
-- [ ] Run Keycloak, perform a delegated token exchange, inspect the resulting token
-- [ ] Search GitHub for existing RFC 8693 implementations that verify hop authorisation
-- [ ] Write the "why OAuth and not macaroons" answer above
+- [ ] Read Birgisson et al., *Macaroons: Cookies with Contextual Caveats*
+      (NDSS 2014), and correct the comparison table
+- [ ] Read the biscuit specification; find its current URL
+- [ ] Run Keycloak and perform a delegated token exchange by hand; record what its
+      token actually looks like (this also unblocks the skipped differential tests)
+- [ ] Check whether Ory Hydra implements RFC 8693
+- [ ] Examine SPIRE's delegated identity API
+- [ ] Search for existing RFC 8693 implementations that verify hop authorisation

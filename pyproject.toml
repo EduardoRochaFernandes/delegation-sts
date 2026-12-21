@@ -21,6 +21,8 @@ dev = [
     # server, so a shared bug cannot cancel itself out.
     "pyjwt[crypto]>=2.10",
     "pytest>=8.3",
+    # Bounds a hung test so a mutation run cannot stall the whole battery.
+    "pytest-timeout>=2.3",
     "pytest-asyncio>=0.24",
     "httpx>=0.28",
     "hypothesis>=6.120",

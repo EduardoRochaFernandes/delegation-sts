@@ -39,11 +39,28 @@ Four rules make it evidence rather than decoration:
    Altering any assertion changes its digest and therefore every link after it.
 
 `verifier/verify_chain.py` recomputes all of this **offline**, from the stored
-assertions and the published keys, with the STS switched off. It verifies
+assertions and from public keys **the auditor supplies** — not from the bundle.
+Review 0005 found the first version reading the keys out of the bundle it was
+checking, which made the whole exercise circular: a chain forged with the
+attacker's own key verified cleanly. `--keys` is now required. It verifies
 signatures with PyJWT rather than the server's JOSE library, and reimplements the
 hash construction rather than importing it, so a shared bug cannot cancel itself
 out. A test checks the two implementations against each other — that is where the
 duplication is accounted for.
+
+## Time, for an audit that happens later
+
+Delegation assertions live at most five minutes. An audit happens afterwards, so
+checking `exp` against the wall clock made every genuine chain fail minutes after
+it was created while forged ones passed. The verifier therefore does not check
+expiry during signature verification. It checks what does not decay — `iat < exp`
+and the lifetime bound — and requires each assertion to have been valid **at the
+moment the token was issued**, or at an auditor-supplied `--as-of`.
+
+The issuance time comes from the bundle, so on its own it only establishes
+internal consistency. `--as-of` is how an auditor ties it to something they know
+independently. That distinction is real and should not be smoothed over when
+describing the tool.
 
 ## Honest limitations
 
@@ -61,6 +78,18 @@ These matter more than the mechanism.
   exists so an existing estate can migrate.
 - **The delegator's key is the whole trust anchor.** A compromised client key
   forges that client's hops, and nothing here detects it.
+- **Tokens are bearer tokens.** Nothing binds an access token to a key the
+  presenter proves possession of. This is R9 of the gap analysis and is the
+  largest unaddressed requirement; DPoP (RFC 9449) or mTLS (RFC 8705) is the
+  obvious next piece of work and is not started. See
+  [requirements.md](../requirements.md).
+- **A first-hop assertion is not bound to a specific token.** It names a
+  delegator, a delegatee and a subject, so within its 300-second life it can be
+  spent on any token that delegator holds for that subject. Binding it to a token
+  digest would close this and is not implemented.
+- **No head hash is published outside the STS**, so a writer who rewrites the
+  store can rewrite every link after it and the recomputation will agree with
+  itself.
 - **This is not an IETF-specified mechanism.** `dlg+jwt` and the `dlg` claim are
   this project's invention, informed by the agent-delegation drafts but not
   conformant to any of them. Describe it as a reference implementation of the
@@ -72,7 +101,11 @@ These matter more than the mechanism.
 
 - `sts/delegation.py` holds the mechanism; `sts/evidence.py` builds bundles;
   `verifier/` checks them.
-- Eleven protections are mutation-tested. One surviving mutant —
-  removing the pre-verification delegator check — is **equivalent**: the
-  post-verification check against `expected_delegator` enforces the same thing.
+- Protections on both sides are mutation-tested by `tools/mutate.py`. One
+  surviving mutant — removing the pre-verification delegator check in
+  `sts/delegation.py` — is **equivalent**: the post-verification check against
+  `expected_delegator` enforces the same thing, and removing *both* fails tests.
   Recorded rather than papered over with a contrived test.
+- `tests/unit/test_verifier_checks.py` builds a synthetic bundle that is correct
+  in every respect and breaks exactly one property per test, because the earlier
+  tests broke genuine bundles in ways that tripped an earlier check.

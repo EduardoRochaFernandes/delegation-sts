@@ -41,3 +41,35 @@ jobs:
 
       - name: Full suite
         run: python -m pytest -q
+
+      # The demo is a deliverable. A demo that has rotted is worse than none: it
+      # fails in front of the person it was meant to convince. Its exit status is
+      # 0 only if the genuine chain verifies AND the tampered one does not AND a
+      # bundle forged from scratch does not.
+      - name: Demo runs end to end
+        run: python -m demo.run_demo
+
+  mutation:
+    # Mutation testing is the project's main defence against tests that pass for
+    # the wrong reason. It rewrites source files, so it runs in its own job on a
+    # clean checkout rather than alongside anything else.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Mutation tests
+        # Fails if any protection has no test that breaks when the protection is
+        # removed. On a hosted runner the interpreter is not in .venv, so the
+        # harness is pointed at the one in PATH.
+        run: python tools/mutate.py
+        env:
+          STS_MUTATE_PYTHON: python
