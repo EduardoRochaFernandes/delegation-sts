@@ -86,6 +86,25 @@ rule, build the fixture so that *only* that rule can make it pass.
 
 **A test that survives its own mutation is decoration.**
 
+### What the harness can and cannot tell you
+
+`tools/mutate.py` reports three outcomes per protection:
+
+- **killed** — at least one test fails when the check is removed. The protection
+  is tested.
+- **equivalent** — removing the check alone cannot change any outcome, because
+  another check covers it. Six are labelled, each with the reason, and each
+  demonstrated rather than assumed. A wrongly labelled equivalent is an untested
+  protection hiding behind a comment.
+- **SURVIVED** — nothing failed. Either the protection has no test, or the suite
+  is flaky.
+
+**That last ambiguity is real and currently unresolved.** Survivors move between
+runs of the same code. One cause was found and fixed — test assertions had a
+60-second life and could expire mid-test under load — but the rest is not
+diagnosed. So a survivor is a prompt to check that protection on its own, not a
+conclusion. Every survivor reported so far has been killed when run individually.
+
 ### Mutate a copy, never the working tree
 
 At Phase 3 the review was told to mutate project files in place and restore
