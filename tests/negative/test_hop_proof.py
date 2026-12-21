@@ -624,3 +624,222 @@ def test_a_generous_first_hop_still_allows_the_chain_to_grow(proving) -> None:
     response = _exchange(proving, proving["backend"], token2, onward, resource=THIRD_RESOURCE)
 
     assert response.status_code == 200, response.text
+
+
+# --- gaps found by mutation (review 0005 follow-up) ----------------------------
+
+
+def test_an_assertion_from_a_deactivated_delegator_is_refused(proving_settings) -> None:
+    """Mutation killed: dropping `or not delegator.active`.
+
+    The delegator is the previous hop's actor, which was active when *it*
+    exchanged. It can be deactivated afterwards, and its outstanding grants must
+    stop working.
+    """
+    agent = RegisteredClient(client_id="agent")
+    frontend = RegisteredClient(client_id="frontend")
+    live = ClientRegistry.from_mapping(
+        {
+            "clients": {
+                "agent": agent.registry_entry(allowed_scopes=["read"], max_delegation_depth=0),
+                "frontend": frontend.registry_entry(
+                    allowed_scopes=["read"], max_delegation_depth=3, serves_audiences=[RESOURCE]
+                ),
+            }
+        }
+    )
+    tokens, assertions = TokenStore(), AssertionStore()
+    http = TestClient(
+        create_app(
+            settings=proving_settings,
+            registry=live,
+            jti_cache=JtiCache(),
+            token_store=tokens,
+            assertion_store=assertions,
+        )
+    )
+    body = agent.form(proving_settings, grant_type="client_credentials")
+    body["resource"] = RESOURCE
+    subject = http.post("/token", data=body).json()["access_token"]
+    assertion = agent.delegation_assertion(
+        proving_settings, to="frontend", subject="agent", scope="read"
+    )
+
+    # Same stores and keys, but the agent is now deactivated.
+    deactivated = ClientRegistry.from_mapping(
+        {
+            "clients": {
+                "agent": agent.registry_entry(
+                    allowed_scopes=["read"], max_delegation_depth=0, active=False
+                ),
+                "frontend": frontend.registry_entry(
+                    allowed_scopes=["read"], max_delegation_depth=3, serves_audiences=[RESOURCE]
+                ),
+            }
+        }
+    )
+    http2 = TestClient(
+        create_app(
+            settings=proving_settings,
+            registry=deactivated,
+            jti_cache=JtiCache(),
+            token_store=tokens,
+            assertion_store=assertions,
+        )
+    )
+    exchange = frontend.form(proving_settings, grant_type=TOKEN_EXCHANGE_GRANT)
+    exchange.update(
+        {
+            "subject_token": subject,
+            "subject_token_type": ACCESS_TOKEN_TYPE,
+            "resource": SECOND_RESOURCE,
+            "delegation_assertion": assertion,
+        }
+    )
+
+    response = http2.post("/token", data=exchange)
+
+    assert response.status_code == 400, "a deactivated delegator's grant still worked"
+
+
+def test_an_assertion_dated_in_the_future_is_refused(proving) -> None:
+    """Mutation killed: dropping the `iat > now + skew` check.
+
+    Close enough ahead that the expiry bound is not what refuses it.
+    """
+    subject = _obtain(proving, proving["agent"])
+    ahead = proving["agent"].delegation_assertion(
+        proving["settings"],
+        to="frontend",
+        subject="agent",
+        scope="read",
+        now=datetime.now(UTC) + timedelta(seconds=180),
+        lifetime_seconds=30,
+    )
+
+    response = _exchange(proving, proving["frontend"], subject, ahead)
+
+    assert response.status_code == 400
+
+
+def test_a_long_lifetime_is_refused_even_without_an_iat(proving) -> None:
+    """Mutation killed: dropping `exp > now + MAX + skew`.
+
+    The existing long-lifetime test carries an `iat`, so the `exp - iat` branch
+    refuses it and the bound against *now* is never reached. Omitting `iat`
+    leaves only that bound.
+    """
+    subject = _obtain(proving, proving["agent"])
+    unbounded = proving["agent"].delegation_assertion(
+        proving["settings"],
+        to="frontend",
+        subject="agent",
+        scope="read",
+        lifetime_seconds=86_400,
+        claims={"iat": OMIT},
+    )
+
+    response = _exchange(proving, proving["frontend"], subject, unbounded)
+
+    assert response.status_code == 400
+
+
+def test_a_backdated_assertion_with_a_long_span_is_refused(proving) -> None:
+    """Mutation killed: dropping `exp - iat > MAX`.
+
+    `exp` sits inside the permitted window measured from now, so only the span
+    measured from `iat` can refuse this.
+    """
+    now = datetime.now(UTC)
+    subject = _obtain(proving, proving["agent"])
+    backdated = proving["agent"].delegation_assertion(
+        proving["settings"],
+        to="frontend",
+        subject="agent",
+        scope="read",
+        claims={
+            "iat": int((now - timedelta(seconds=400)).timestamp()),
+            "exp": int((now + timedelta(seconds=100)).timestamp()),
+        },
+    )
+
+    response = _exchange(proving, proving["frontend"], subject, backdated)
+
+    assert response.status_code == 400
+
+
+def test_an_oversized_assertion_is_refused(proving) -> None:
+    """Mutation killed: dropping the size cap."""
+    subject = _obtain(proving, proving["agent"])
+    padded = proving["agent"].delegation_assertion(
+        proving["settings"],
+        to="frontend",
+        subject="agent",
+        scope="read",
+        claims={"padding": "x" * 9000},
+    )
+
+    response = _exchange(proving, proving["frontend"], subject, padded)
+
+    assert response.status_code == 400
+
+
+def test_a_multi_key_delegator_must_name_the_key_that_signed(proving_settings) -> None:
+    """Mutation killed: falling back to the delegator's first key when `kid` misses.
+
+    Two registered keys, an assertion signed with the second but naming the
+    first. Only checking that the named key is the one that verifies refuses it.
+    """
+    agent = RegisteredClient(client_id="agent")
+    spare = RegisteredClient(client_id="agent")
+    frontend = RegisteredClient(client_id="frontend")
+    registry = ClientRegistry.from_mapping(
+        {
+            "clients": {
+                "agent": agent.registry_entry(
+                    allowed_scopes=["read"],
+                    max_delegation_depth=0,
+                    jwks=[agent.public_jwk, spare.public_jwk],
+                ),
+                "frontend": frontend.registry_entry(
+                    allowed_scopes=["read"], max_delegation_depth=3, serves_audiences=[RESOURCE]
+                ),
+            }
+        }
+    )
+    http = TestClient(
+        create_app(
+            settings=proving_settings,
+            registry=registry,
+            jti_cache=JtiCache(),
+            token_store=TokenStore(),
+            assertion_store=AssertionStore(),
+        )
+    )
+    body = agent.form(proving_settings, grant_type="client_credentials")
+    body["resource"] = RESOURCE
+    subject = http.post("/token", data=body).json()["access_token"]
+
+    # Signed by `spare`, header names `agent`'s kid.
+    forged = spare.delegation_assertion(
+        proving_settings,
+        to="frontend",
+        subject="agent",
+        scope="read",
+        header={"kid": agent.kid},
+    )
+    forged = forged.split(".")
+    # Keep the claims' iss as "agent" so the delegator check is satisfied.
+    exchange = frontend.form(proving_settings, grant_type=TOKEN_EXCHANGE_GRANT)
+    exchange.update(
+        {
+            "subject_token": subject,
+            "subject_token_type": ACCESS_TOKEN_TYPE,
+            "resource": SECOND_RESOURCE,
+            "delegation_assertion": ".".join(forged),
+        }
+    )
+
+    response = http.post("/token", data=exchange)
+
+    assert response.status_code == 400
