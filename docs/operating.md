@@ -4,9 +4,9 @@ What the server needs to start, what it refuses to do without, and how it fails.
 
 ## Starting it
 
-Install first (`python -m venv .venv`, then
-`.\.venv\Scripts\python.exe -m pip install -e ".[dev]"`; on Linux and macOS the
-interpreter is `.venv/bin/python`).
+Install first: `python -m venv .venv`, then
+`.\.venv\Scripts\python.exe -m pip install -e ".[dev]"`. On Linux and macOS the
+interpreter is `.venv/bin/python` and the gate is `./check.sh`.
 
 ```powershell
 .\.venv\Scripts\python.exe -m uvicorn sts.app:app
@@ -22,16 +22,44 @@ It will start with no configuration, but it will not **do** much:
 Both defaults are deliberate: a server that has not been told who it serves
 should refuse, not invent.
 
+For a registry with keys you actually hold, and the full sequence of commands,
+see "Using the pieces by hand" in the [README](../README.md):
+
 ```powershell
-$env:STS_CLIENT_REGISTRY_PATH = "clients.json"
-$env:STS_RESOURCE_AUDIENCES = '["https://api.example.com/inventory"]'
-.\.venv\Scripts\python.exe -m uvicorn sts.app:app
+.\.venv\Scripts\python.exe -m demo.live prepare --registry-dir demo-data --keys-dir demo-data
+$env:STS_ISSUER = "http://127.0.0.1:8000"
+$env:STS_CLIENT_REGISTRY_PATH = "demo-data\clients.json"
+$env:STS_RESOURCE_AUDIENCES = '["https://api.local/inventory","https://api.local/orders","https://api.local/billing"]'
+.\.venv\Scripts\python.exe -m uvicorn sts.app:app --port 8000
 ```
+
+`STS_ISSUER` must be the address clients use, exactly: it is the `iss` of every
+token and the only `aud` a client assertion may carry.
+
+## The audit log
+
+Wire errors are deliberately uninformative: an unknown token, a caller with no
+right to it, a bad hop proof and a revoked ancestor all look the same to the
+client. The reason is written to the `sts.audit` logger, on stderr:
+
+```text
+INFO sts.audit token_exchanged actor=frontend subject=agent jti=… from_jti=… depth=1 aud=… scope=…
+INFO sts.audit request_refused error=invalid_request reason=delegation_missing client='frontend' authenticated=yes path=/token
+```
+
+`client` is the authenticated caller when there is one; otherwise it is the
+identity the request claimed, which proves nothing, and `authenticated=no` says
+so. `STS_LOG_LEVEL` sets the level. If you embed the app instead of running
+`sts.app:app`, call `sts.app.configure_logging()` or attach your own handler to
+the `sts` logger; without either, these lines go nowhere.
+
+This is ordinary logging: not signed, not hash-linked, not shipped anywhere.
 
 ## Single process, and why
 
-**It refuses to run with more than one worker**, and raises on
-`WEB_CONCURRENCY`, `UVICORN_WORKERS` or `GUNICORN_WORKERS` above 1.
+**Run one worker.** The server refuses to start when `WEB_CONCURRENCY`,
+`UVICORN_WORKERS` or `GUNICORN_WORKERS` asks for more than one, but it cannot
+detect `uvicorn --workers 2`, which starts and then misbehaves.
 
 Signing keys, the replay cache, the token store and the assertion store are all
 in process memory. Two workers would each hold a different active signing key, so
@@ -60,11 +88,17 @@ shared `.env` are ignored rather than fatal.
 | `access_token_ttl_seconds` | 300 | |
 | `clock_skew_seconds` | 60 | |
 | `key_retirement_grace_seconds` | 3600 | Must be ≥ `access_token_ttl + clock_skew`, or rotation strands unexpired tokens |
-| `key_staging_seconds` | 600 | Must be ≥ `jwks_cache_max_age_seconds`, or a cached verifier will not know a new `kid` |
+| `key_staging_seconds` | 600 | How long a new key is published before it signs. Must be ≥ `jwks_cache_max_age_seconds`, or a cached verifier will not know a new `kid` |
+| `key_rotation_interval_seconds` | 0 | 0 means the key is never rotated while the process runs (a restart replaces it anyway). When set, a successor is published this long after the active key started signing and takes over `key_staging_seconds` later. Rotation is driven by incoming requests, not a timer |
+| `jwks_cache_max_age_seconds` | 300 | `Cache-Control` on `/jwks.json` |
+| `metadata_cache_max_age_seconds` | 3600 | `Cache-Control` on the metadata document |
+| `service_documentation` | the repository URL | Advertised in the metadata |
+| `log_level` | `INFO` | Level of the `sts` logger, including the audit trail |
+| `client_registry_path` | *(none)* | The registry file |
 | `resource_audiences` | *(empty)* | Cannot contain the issuer or this server's own endpoints |
 | `require_delegation_assertions` | **true** | Turning it off returns the server to RFC 8693's unproven chain. A weakening, not a neutral option |
-| `replay_cache_max_entries(_per_client)` | 50000 / 2000 | Per-client quota exists so one client cannot lock out the rest |
-| `token_store_max(_per_client)` | 50000 / 2000 | Same reason. Expired records are kept as evidence until a store is full |
+| `replay_cache_max_entries(_per_client)` | 50000 / 2000 | Per-client quota exists so one client cannot lock out the rest. Every authenticated request spends an entry for the life of its assertion, which is its remaining lifetime plus the clock tolerance. That caps one client at roughly 2000 ÷ (assertion lifetime + 60) requests a second: about 16 with 60-second assertions, under 6 with 300-second ones. A resource server that introspects on every call should use short assertions or a larger quota |
+| `token_store_max(_per_client)` | 50000 / 2000 | Same reason. Expired records are kept as evidence until space is needed, and then the oldest goes first. A client at its own quota displaces only its own expired records |
 
 Several of these are validated against each other at startup and will refuse to
 load rather than run in an unsafe combination.
@@ -76,57 +110,58 @@ private key material. See [clients.example.json](../clients.example.json).
 
 | Field | Meaning |
 |---|---|
+| `jwks` | The client's public keys, as JWKs, each with a `kid`. EC P-256 or RSA of at least 2048 bits. Required |
+| `name`, `kind` | A label, and one of `agent`, `service`, `human_proxy`. Informational |
 | `allowed_scopes` | Ceiling on what this client may ever hold |
-| `max_delegation_depth` | 0 means it cannot delegate at all |
+| `max_delegation_depth` | The deepest position in a chain at which this client may **receive** authority: 1 lets it take a first hop, 0 means it can never be delegated to. It does not limit what the client may delegate onward — the client that starts a chain needs only 0 |
 | `serves_audiences` | Resources this client **is**, so it may act on tokens addressed to them |
 | `may_target_audiences` | Resources it may aim an exchanged token at. Empty means any configured one — opt-in tightening, off by default |
 | `may_introspect` | Lets it introspect **other** clients' tokens. A resource server needs it; an agent does not. It does not grant revocation |
 | `active` | Must be a real boolean. `"false"` as a string is refused, because `bool("false")` is `True` |
 
+Any other field is refused, so a misspelt one cannot be silently ignored, and a client id may not begin with `dlg:`.
+
 ## Getting evidence out, and verifying it
 
-```powershell
-# as the client that holds the token, authenticated like any other request
-curl.exe -X POST http://localhost:8000/evidence -d "token=<access token>" `
-     -d "client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer" `
-     -d "client_assertion=<signed assertion>" -o bundle.json
+`POST /evidence` with a token returns the bundle for the chain behind it: the
+token records, the signed assertion for each hop, and the public keys involved.
+It contains **no access tokens**. The caller authenticates like any other
+request, and must be the client the token was issued to or one flagged
+`may_introspect`; everyone else gets the same answer as for a token that does
+not exist. [ADR 0008](adr/0008-evidence-export.md) has the reasoning, and
+`demo.live` shows the call being made.
 
-.\.venv\Scripts\python.exe -m verifier.verify_chain bundle.json --registry clients.json --issuer https://sts.example.com
+Records live in process memory. They are kept after a token expires, until
+space is needed, but a restart loses them, so **export a bundle while the
+server that issued the chain is still running**.
+
+```powershell
+.\.venv\Scripts\python.exe -m verifier.verify_chain bundle.json --registry clients.json --issuer http://127.0.0.1:8000
 ```
 
-`POST /evidence` returns the bundle for the chain behind a token: the token
-records, the signed assertion for each hop, and the public keys involved. It
-contains **no access tokens**. The rule for who may ask is the introspection
-rule — the client the token was issued to, or one flagged `may_introspect` —
-and everyone else gets the same answer as for a token that does not exist.
-[ADR 0008](adr/0008-evidence-export.md) has the reasoning.
-
-Records live in process memory. They are kept after a token expires and are only
-discarded when a store is full, but a restart loses them, so **export a bundle
-while the server that issued the chain is still running**.
-
-The verifier needs a **trust anchor**, and it must come from somewhere other
-than the server being audited:
-
-- `--registry clients.json` — the deployment's client registry, from wherever it
-  is kept under change control; or
-- `--keys trusted_keys.json` — `{client_id: {"keys": [jwk, ...]}}`, for keys
-  obtained from each client directly or from a transparency log.
+| Option | |
+|---|---|
+| `--registry FILE` | The trust anchor: the deployment's client registry, taken from wherever it is kept under change control, **not** from the server being audited. A client it marks inactive is not trusted as a signer, and no record may give a client a scope it does not allow |
+| `--keys FILE` | The alternative anchor: `{client_id: {"keys": [jwk, …]}}`, for keys obtained from each client directly |
+| `--issuer URL` | **Required.** The deployment being audited. A bundle names its own issuer, so one from somewhere else is consistent with itself |
+| `--as-of TIME` | A moment at which you independently know the newest token was in use. Nothing in the chain may be dated later, and the moment must fall within that token's recorded life |
+| `--skew SECONDS` | Clock tolerance, 60 by default. Use the server's `clock_skew_seconds` |
+| `--include-inactive` | With `--registry`: trust clients it marks inactive too, to audit a chain from before one was disabled |
+| `--json` | Machine-readable output |
 
 The bundle carries its own copy of the keys, and the verifier **never uses
 them**; it compares them against the trusted set and warns on any difference. An
 earlier version read the keys from the bundle, which made the whole exercise
 circular: see [review 0005](reviews/0005-phase-4.md).
 
-`--as-of` pins the audit to a time the auditor knows independently. Without it,
-each assertion is checked against the issuance time recorded in the bundle, which
-only establishes internal consistency.
-
 Exit status: `0` verified, `1` did not verify, `2` the input could not be read.
+A check that raises is reported as a failure, never as a pass.
 
-A PASS covers what the delegators signed. It does not cover each token's
-audience or timestamps, revocation, or the first token's scope: those are the
-server's records, and the verifier says so with every PASS.
+**A PASS says the delegators authorised a chain of this shape. It does not say
+the server issued these tokens.** Token identifiers, audiences, timestamps,
+revocation, the first token's scope and each later token's exact scope are the
+server's records, and the verifier lists them with every PASS. A revoked record
+is flagged in the output but does not turn a PASS into a FAIL.
 
 ## With Docker
 
@@ -148,7 +183,9 @@ it exits 0 when both happened as they should. The server stays up on
 | Every request is `invalid_client` | Empty registry, or `kid` not in the client's registered keys |
 | `/token` returns `invalid_target` | `STS_RESOURCE_AUDIENCES` unset, or more than one configured and no `resource` sent |
 | Exchange returns `invalid_request` with no detail | By design: unknown token, not-permitted caller, bad hop proof and inactive actor are deliberately indistinguishable. The real cause is in the audit log as a `reason_code` |
-| `503 temporarily_unavailable` | A per-client quota is full. Client-induced, not a server fault |
+| `503 temporarily_unavailable` | A quota or a store is full: the client's own replay or token quota, or the assertion store holding nothing but live evidence. Retry after the interval given |
+| A hop proof is refused as replayed | An assertion authorises one exchange. A request refused for another reason does not spend it, but an accepted one does |
+| `invalid_client` from a client that worked against another server | Its assertion's `aud` is the token endpoint URL. It must be the issuer identifier, alone — [ADR 0009](adr/0009-assertion-audience.md) |
 | Tokens stop verifying after a restart | Keys are regenerated. Expected |
 | A revoked token still passes signature checks | Expected, and inherent to self-contained tokens. Anything needing prompt revocation must introspect |
 

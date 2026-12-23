@@ -57,12 +57,17 @@ checking `exp` against the wall clock made every genuine chain fail minutes afte
 it was created while forged ones passed. The verifier therefore does not check
 expiry during signature verification. It checks what does not decay — `iat < exp`
 and the lifetime bound — and requires each assertion to have been valid **at the
-moment the token was issued**, or at an auditor-supplied `--as-of`.
+moment its token was issued**, as recorded in the bundle, with the clock
+tolerance the server itself applies. (The first version allowed no tolerance and
+so failed evidence the server had been right to accept.)
 
-The issuance time comes from the bundle, so on its own it only establishes
-internal consistency. `--as-of` is how an auditor ties it to something they know
-independently. That distinction is real and should not be smoothed over when
-describing the tool.
+That issue time comes from the bundle, so on its own this only establishes
+internal consistency. `--as-of` ties it to something the auditor knows
+independently: a moment at which the newest token was seen in use. No assertion
+in the chain may then be dated after that moment, and the moment must fall
+within the newest token's recorded life. (The first version applied `--as-of` to
+every hop as a single instant, which no chain with hops more than an assertion
+lifetime apart could satisfy.)
 
 ## Honest limitations
 
@@ -89,25 +94,31 @@ These matter more than the mechanism.
   delegator, a delegatee and a subject, so within its 300-second life it can be
   spent on any token that delegator holds for that subject. Binding it to a token
   digest would close this and is not implemented.
-- **No head hash is published outside the STS**, so a writer who rewrites the
-  store can rewrite every link after it and the recomputation will agree with
-  itself.
 - **This is not an IETF-specified mechanism.** `dlg+jwt` and the `dlg` claim are
   this project's invention, informed by the agent-delegation drafts but not
   conformant to any of them. Describe it as a reference implementation of the
-  gap, never as a standard. The prior-art note in `docs/prior-art.md` is still
-  unfinished: macaroons and biscuit tokens do attenuation and offline chain
-  verification already, and the honest comparison has not been written.
+  gap, never as a standard. Macaroons and Biscuit tokens already do attenuation
+  and offline chain verification; how this differs is argued in
+  [prior-art.md](../prior-art.md), where two rows still rest on secondary
+  knowledge and say so.
+- **A PASS is about authorisation, not about events.** The verifier cannot show
+  that the server issued the tokens a bundle describes, and a bundle can be
+  written by hand around one genuine assertion. Binding each assertion to the
+  token it authorised and having the server sign its records would narrow this,
+  and neither is implemented.
+- **The delegator does not name a target.** `dlg` bounds scope and depth; where
+  the delegatee takes the authority is limited only by the registry's
+  `may_target_audiences`, which is off by default.
 
 ## Consequences
 
 - `sts/delegation.py` holds the mechanism; `sts/evidence.py` builds bundles;
   `verifier/` checks them.
-- Protections on both sides are mutation-tested by `tools/mutate.py`. One
-  surviving mutant — removing the pre-verification delegator check in
-  `sts/delegation.py` — is **equivalent**: the post-verification check against
-  `expected_delegator` enforces the same thing, and removing *both* fails tests.
-  Recorded rather than papered over with a contrived test.
+- Protections on both sides are mutation-tested by `tools/mutate.py`. A few
+  mutants are **equivalent** — a second check enforces the same thing, as with
+  the delegator being compared before and after signature verification — and
+  each is listed in the harness with the reason, rather than papered over with a
+  contrived test.
 - `tests/unit/test_verifier_checks.py` builds a synthetic bundle that is correct
   in every respect and breaks exactly one property per test, because the earlier
   tests broke genuine bundles in ways that tripped an earlier check.

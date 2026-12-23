@@ -53,9 +53,9 @@ before the next increment starts.
 | Phase 1b — client authentication | 2026-12-20 | 2 high defects (replay in the skew window, cross-client lockout) plus 7 smaller ones fixed; 4 accepted. Verdict: "not yet sound enough for Phase 2". [Review 0002](reviews/0002-phase-1b.md) |
 | Phase 2 — token issuance, introspection, revocation | 2026-12-20 | 8 defects fixed, 4 accepted. The decisive finding was that the suite could not detect missing signature verification at all. [Review 0003](reviews/0003-phase-2.md) |
 | Phase 3 — RFC 8693 token exchange | 2026-12-20 | 5 code defects fixed, 3 accepted; **five protections had no test at all**, each confirmed by a surviving mutation. All nine now fail a test. [Review 0004](reviews/0004-phase-3.md) |
-
 | Phase 4 — signed hop assertions, offline verifier | 2026-12-20/21 | 1 critical (the verifier trusted keys from the bundle it was checking), 2 high, several smaller; all fixed. [Review 0005](reviews/0005-phase-4.md) |
 | Phase 5 — evidence export, comparison, hardening | 2026-12-23 | Found by the work itself: the project could not be installed from a clean clone, four verifier defects surfaced by property-based tests, and a public claim about a Keycloak issue that the issue did not support. [Review 0006](reviews/0006-phase-5.md) |
+| A cold read of the published repository | 2026-12-23 | The central claim held; revocation did not reach the exchange endpoint, any client could erase others' evidence, the verifier failed genuine evidence and crashed on some input, the audit log was never written, and the hands-on commands did not work. All fixed. [Review 0006, addendum](reviews/0006-phase-5.md) |
 
 **Every review ended with defects that had to be fixed before the next phase.**
 That is the process working, not failing. In each case the fix was re-verified
@@ -94,12 +94,12 @@ rule, build the fixture so that *only* that rule can make it pass.
 ### What the harness can and cannot tell you
 
 `tools/mutate.py` reports four outcomes per protection. At the end of Phase 5:
-57 mutations, 51 killed, 6 equivalent, none surviving.
+71 mutations, 63 killed, 8 equivalent, none surviving.
 
 - **killed** — a test fails when the check is removed, and the harness names it.
   The protection is tested.
 - **equivalent** — removing the check alone cannot change any outcome, because
-  another check covers it. Six are labelled, each with the reason, and each
+  another check covers it. Eight are labelled, each with the reason, and each
   demonstrated rather than assumed. A wrongly labelled equivalent is an untested
   protection hiding behind a comment.
 - **SURVIVED** — every test still passed. The protection has no test.

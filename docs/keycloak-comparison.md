@@ -54,7 +54,7 @@ The refusal is what matters and it is the same. The codes differ.
 | | Keycloak | This server |
 |---|---|---|
 | **Standard exchange and `act`** | No `act` claim. The token names its current holder in `azp`; whoever held it before is not recorded | Every exchange records the actor in `act`. There is no way to exchange without one — [ADR 0005](adr/0005-delegation-only.md) |
-| **`resource` (RFC 8707)** | Accepted and ignored: the request succeeds and `aud` is unchanged. Its documentation says the parameter is not supported yet. Targets are named with `audience` | Honoured; it is how a target is chosen. `audience` is accepted as an alias — [ADR 0004](adr/0004-token-audience.md) |
+| **`resource` (RFC 8707)** | Accepted and ignored: the request succeeds and `aud` is unchanged. Its documentation says the parameter is not supported yet. Targets are named with `audience` | Honoured; it is how a target is chosen. `audience` is accepted too, naming one of the same configured identifiers; RFC 8693 treats the two as distinct, and this server has only the one namespace — [ADR 0004](adr/0004-token-audience.md) |
 | **`requested_token_type`** | Will issue an ID token on request | Access tokens only |
 | **The `act` claim** | `{"sub": "<service account id>", "client_id": "agent"}` | `{"sub": "agent"}`, nested for each earlier hop |
 | **Authorising an actor** | The user names it at login (`scope=delegation:client:agent`), consents, and Keycloak mints `may_act` into the subject token. An actor not named there is refused | The delegator signs an assertion naming the delegatee. An assertion naming someone else is refused |

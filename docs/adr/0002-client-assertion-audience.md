@@ -1,6 +1,11 @@
 # ADR 0002 — What `aud` a client assertion must carry
 
-**Status:** accepted · **Date:** 2026-12-20 · **Phase:** 1b
+**Status:** superseded by [ADR 0009](0009-assertion-audience.md) · **Date:** 2026-12-20 · **Phase:** 1b
+
+> Kept as the record of a decision that was wrong. It accepted two audience
+> values and any matching member of an array, and it misquoted OpenID Connect
+> Core §9, which names the token endpoint, not the issuer. RFC 10070 now requires
+> the issuer identifier as the sole value. ADR 0009 has the current rule.
 
 ## Context
 

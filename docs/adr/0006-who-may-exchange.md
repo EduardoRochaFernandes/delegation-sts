@@ -57,6 +57,10 @@ the flow that matters.
 ## Consequences
 
 - `_may_exchange` in `sts/exchange.py` is the only place this is decided.
-- Mutating it to `return True` fails 3 tests; removing the cycle check fails 1;
-  removing the depth check fails 1. Each rule is tested in isolation, after an
-  earlier version where the cycle and depth tests masked one another.
+- Mutating it to `return True`, removing the cycle check, and removing the
+  depth check each fail tests. Each rule is tested in isolation, after an earlier
+  version where the cycle and depth tests masked one another.
+- Rule 1 means a client may exchange its **own** root token, and then it is also
+  the party that has to sign for the hop: `sub` and `act` name the same client.
+  Nothing is gained that the client could not have requested directly, so it is
+  allowed, but it is self-authorised by construction and the chain says so.

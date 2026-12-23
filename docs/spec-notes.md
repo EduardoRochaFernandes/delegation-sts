@@ -55,7 +55,10 @@ delegation examples, and had no reply when this was written.
 Required in the request: `grant_type`, `subject_token`, `subject_token_type`.
 Optional: `resource`, `audience`, `scope`, `requested_token_type`, `actor_token`,
 `actor_token_type` — with `actor_token_type` required whenever `actor_token` is
-present, which this implementation enforces.
+present and forbidden otherwise, both of which this implementation enforces.
+`resource` is a URI and `audience` a logical name, and the RFC allows both at
+once; this server has a single namespace of targets and accepts either
+parameter as naming one of them.
 
 `issued_token_type` is **required** in the response. This matters: it is why the
 generic `urn:...:token-type:jwt` was removed from the issuable set rather than
@@ -75,7 +78,7 @@ was asked is a small lie in precisely the field that exists to prevent it.
 ## RFC 9068 — JWT profile for access tokens ◻
 
 Used for: the `at+jwt` header type and the required claim set (`iss`, `exp`,
-`aud`, `sub`, `client_id`, `iat`, `jti`). §2.2.1 is why `sub` is the client id
+`aud`, `sub`, `client_id`, `iat`, `jti`). §2.2 is why `sub` is the client id
 for `client_credentials` — with no resource owner, the client is the subject.
 
 The explicit `typ` is the reason a client assertion cannot be presented as an
@@ -89,18 +92,24 @@ access token, or the reverse. Phase 4 relies on the same trick a third time with
 Used for: `private_key_jwt`. Two points the specification leaves to the
 implementer, both of which this project had to decide:
 
-- **Replay.** §3 item 7 requires rejecting a reused `jti` within the assertion's
-  validity window, without saying how. Here: an in-memory cache with a per-client
+- **Replay.** §3 item 7 makes `jti` optional and says the server **MAY** keep
+  used values to prevent replay; §6 says outright that replay protection is not
+  mandated. This server requires a `jti` and refuses a reused one, which is
+  stricter than the RFC asks. Here: an in-memory cache with a per-client
   quota, retained until `exp + skew` rather than `exp` — see
   [review 0002](reviews/0002-phase-1b.md), where retaining only to `exp` left a
   window in which an expired-but-still-accepted assertion replayed indefinitely.
-- **Audience.** §3 requires "a value that identifies the authorization server"
-  without choosing one. RFC 7523's example is the token endpoint; OpenID Connect
-  Core §9 uses the issuer. Both are accepted — see
-  [ADR 0002](adr/0002-client-assertion-audience.md).
+- **Audience.** §3 item 3 requires "a value that identifies the authorization
+  server" and says the token endpoint URL MAY be used; OpenID Connect Core §9
+  says it SHOULD be the token endpoint URL. **RFC 10070 (November 2026) replaced
+  this for client authentication:** the issuer identifier MUST be the sole
+  value, and the token endpoint URL MUST NOT be used. This server follows RFC
+  10070 — see [ADR 0009](adr/0009-assertion-audience.md), which supersedes an
+  earlier decision that accepted both and misquoted OIDC Core.
 
-§3 item 6 says a server **MAY** reject an assertion with an unreasonably long
-validity. This one does, at 300 seconds, which is stricter than most and will
+§3 item 4 notes that a server may reject an assertion whose `exp` is
+unreasonably far in the future (item 6 says the same of an `iat` far in the
+past). This one does, at 300 seconds, which is stricter than most and will
 break a conforming client that mints hour-long assertions.
 
 ---
@@ -121,9 +130,11 @@ when empty.
 
 ## RFC 7517 / RFC 7638 — JWK and thumbprints ◻
 
-Key ids are RFC 7638 thumbprints rather than assigned names, so two parties can
-compute the same `kid` for the same key independently. The offline verifier
-relies on that.
+The **server's** key ids are RFC 7638 thumbprints rather than assigned names, so
+two parties can compute the same `kid` for the same key independently. Clients'
+key ids are whatever the registry says; a thumbprint is a good choice and the
+examples use one, but the server only needs them unique per client, and the
+offline verifier simply looks up the `kid` an assertion names.
 
 RFC 7638 §3.1's published RSA vector is pinned in
 `tests/unit/test_keystore.py::test_rfc7638_helper_matches_the_published_vector`,
@@ -139,10 +150,19 @@ specification rather than against the library under test.
   demand a `WWW-Authenticate` challenge naming a scheme that does not apply. See
   [ADR 0003](adr/0003-invalid-client-status-code.md).
 - **6749 §3.3**: a server default for `scope` is permitted when the parameter is
-  *omitted*. An empty string is not an omission, and is refused.
-- **7662 §4**: an inactive token must reveal nothing but its state. Expired,
-  revoked, never-existed and belonging-to-someone-else all answer
-  `{"active": false}`.
+  *omitted*. **§3.2** adds that a parameter sent without a value "MUST be treated
+  as if [it] were omitted", so `scope=` over HTTP gets the default like no
+  `scope` at all; the framework delivers it that way. The stricter check inside
+  the server, which refuses an empty scope, guards callers of the function, not
+  the wire. §3.2 also forbids repeating a parameter, which is refused.
+- **7662 §2.2**: for an inactive token the server SHOULD NOT say anything beyond
+  `active: false` (§4 explains why introspection is otherwise a way to fish for
+  tokens). Expired, revoked, never-existed and belonging-to-someone-else all
+  answer `{"active": false}`.
+- **7009 §2.1**: a revocation request for a token issued to another client "is
+  refused and the client is informed". This server does not inform: it answers
+  200 and changes nothing, because any other answer confirms that the token
+  exists. A deliberate deviation.
 - **7009 §2.1**: `token_type_hint` is a hint. Refusing an unknown one broke
   conforming clients that always send `refresh_token`; unknown hints are now
   logged and ignored.
@@ -186,7 +206,8 @@ it expires 9 November 2025.
 ## Reading still outstanding
 
 - RFC 8693 §§2.3–5 in full (only §1.1, §2.1, §2.2 and §4.1 have been read closely)
-- RFC 9068 and RFC 7523 end to end
+- RFC 9068 and RFC 7523 end to end, and RFC 10070, of which only the audience
+  rule has been read
 - The macaroons paper and the biscuit specification — see
   [prior-art.md](prior-art.md), where two comparison claims depend on them
 - ~~Keycloak's token exchange in practice~~ — done; see

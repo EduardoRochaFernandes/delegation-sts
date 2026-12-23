@@ -19,7 +19,7 @@ delegation chain and their tests ([ADR 0001](adr/0001-no-authorization-endpoint.
 | **1a — Keys and metadata** | Key generation and staged rotation, JWKS, RFC 8414 metadata | A stock library validates the JWKS; rotation never strands a verifier | Done. [Review 0001](reviews/0001-phase-1a.md) |
 | **1b — Client authentication** | `private_key_jwt` (RFC 7523), replay protection, a client registry | Every malformed, replayed, expired or mis-addressed assertion is refused, identically | Done. [Review 0002](reviews/0002-phase-1b.md) |
 | **2 — Tokens** | RFC 9068 access tokens, introspection, revocation, resource indicators | A stock JWT library accepts the tokens and rejects wrong audience, type, signature and expiry | Done. [Review 0003](reviews/0003-phase-2.md) |
-| **3 — Token exchange** | RFC 8693 delegation with the nested `act` chain, depth limits, who may exchange | A three-hop chain issues correctly; depth is enforced; behaviour is compared in writing against Keycloak | Chain and limits done in Phase 3 ([Review 0004](reviews/0004-phase-3.md)). **The Keycloak comparison slipped to Phase 5** |
+| **3 — Token exchange** | RFC 8693 delegation with the nested `act` chain, depth limits, who may exchange | A chain through three parties issues correctly; depth is enforced; behaviour is compared in writing against Keycloak | Chain and limits done in Phase 3 ([Review 0004](reviews/0004-phase-3.md)). **The Keycloak comparison slipped to Phase 5** |
 | **4 — Provable chain** | Signed hop assertions, scope attenuation, hash-linked chain, offline verifier | The verifier returns PASS for a genuine chain and FAIL, naming the link, for a tampered one | Done, after the review found the first verifier could be made to PASS a forgery. [Review 0005](reviews/0005-phase-4.md) |
 | **5 — Hardening** | Evidence export, differential and property-based tests, documentation, a runnable demo | CI is green; the negative suite covers the planned attack list; the demo runs from `docker compose up` on a clean machine | Done, with the caveats below. [Review 0006](reviews/0006-phase-5.md) |
 
@@ -31,6 +31,7 @@ delegation chain and their tests ([ADR 0001](adr/0001-no-authorization-endpoint.
 | Evidence export | `POST /evidence`, [ADR 0008](adr/0008-evidence-export.md) |
 | Differential tests against Keycloak | 21 comparisons against a real 26.8.4, run in CI |
 | Property-based tests | Rules over generated input, for the verifier and the server |
+| An outside read | Done after the push, from a fresh clone. It found real defects; see review 0006's addendum |
 | Demo from `docker compose up` | Written, and run by CI on every push. **Not run on a local Docker installation**: the development machine has none |
 | A recorded five-minute demo | **Not recorded.** The script is in [demo-script.md](demo-script.md) |
 
@@ -55,8 +56,13 @@ delegation chain and their tests ([ADR 0001](adr/0001-no-authorization-endpoint.
 
 1. **Sender-constrained tokens** (DPoP, RFC 9449). Tokens are bearer tokens; this
    is the largest gap against [requirements.md](requirements.md).
-2. **Durable stores and a real key store.** Everything is in process memory.
-3. **An audit-only credential** for exporting evidence.
-4. **Publishing chain heads outside the server**, which would turn "tampering is
+2. **Evidence that the tokens were issued.** A PASS shows the delegators agreed
+   to a chain; it does not show the chain happened. Binding each assertion to the
+   token it authorised (and to a target audience), and having the server sign
+   its records, would let a bundle say both.
+3. **Durable stores and a real key store.** Everything is in process memory.
+4. **An audit-only credential** for exporting evidence.
+5. **Publishing chain heads outside the server**, which would turn "tampering is
    detectable by someone holding the assertions" into "detectable by anyone".
-5. **Per-audience introspection rights.**
+6. **Per-audience introspection rights**, a lock file and pinned build inputs,
+   and a licence.

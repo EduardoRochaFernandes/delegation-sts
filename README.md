@@ -42,8 +42,8 @@ python -m venv .venv
 On Linux or macOS the interpreter is `.venv/bin/python`. With Docker and nothing
 else: `docker compose up --build`.
 
-`demo.live` starts the server as its own process, runs a three-hop chain against
-it over HTTP, asks the server for the evidence, stops the server, and verifies
+`demo.live` starts the server as its own process, runs a chain of three parties
+(two delegations) against it over HTTP, asks the server for the evidence, stops the server, and verifies
 the evidence in a third process. Abridged output:
 
 ```text
@@ -67,8 +67,10 @@ the evidence in a third process. Abridged output:
             had to authorise it; every link recomputes; scope never widens.
 
             Taken on the server's word, because no delegator signs them:
-            each token's audience and times, whether it was revoked, and
-            the scope of the first token.
+            that these tokens were issued at all, and their identifiers;
+            each token's audience and times, and whether it was revoked;
+            the first token's scope, and each later token's exact scope
+            within what was delegated.
 
 10. The same bundle with one assertion's scope widened by hand:
 
@@ -106,7 +108,7 @@ Three things make a chain checkable:
    JWT (`typ: dlg+jwt`) signed by the party handing authority on, naming who
    receives it, over which subject, with which scope, and for how many further
    hops. Who that signer has to be is decided by the chain itself, never by the
-   request, so a client cannot authorise itself.
+   request, so a client cannot authorise itself to act on someone else's token.
 2. **Scope only narrows.** A token's scope is bounded three times: by the token
    it came from, by what the receiving client is registered for, and by what the
    delegator actually granted.
@@ -137,14 +139,22 @@ flowchart LR
 ## What a PASS proves, and what it does not
 
 A PASS means: for every hop, the party that had to authorise it signed for it
-with a key you supplied; the hops are in the order the token claims; and no hop
-holds more scope than it was given.
+with a key you supplied; the hops are in the order the chain claims; and no hop
+holds more scope than it was given. In short, **the delegators authorised a
+chain of this shape.**
 
-It does **not** prove the fields no delegator signs. Each token's audience and
-timestamps, whether it was revoked, and the scope of the very first token are
-the server's own records; someone able to rewrite a bundle can change them. The
-verifier prints this with every PASS, and a test pins the boundary so the
-documents cannot drift from the code.
+It does **not** mean the server issued these tokens. A delegator signs who it
+delegates to, over which subject, up to which scope, after which earlier hops.
+Everything else in a bundle is the server's own record: that the tokens existed
+at all and their identifiers, each token's audience and timestamps, whether it
+was revoked, the first token's scope, and each later token's exact scope inside
+what was delegated. Someone able to write a bundle can change those, or type one
+by hand around a single genuine assertion, and it still verifies. The verifier
+prints this with every PASS, and a test pins the boundary so the documents
+cannot drift from the code.
+
+So the question a PASS answers is "did the parties named here agree to this?",
+not "did this happen?". The first is the one RFC 8693 leaves unanswerable.
 
 Three more limits to know before describing this to anyone:
 
@@ -182,8 +192,8 @@ and SPIFFE are covered in [docs/prior-art.md](docs/prior-art.md).
 | Specification | Scope here |
 |---|---|
 | [RFC 8414](https://www.rfc-editor.org/rfc/rfc8414) Authorization Server Metadata | Built only from routes that exist |
-| [RFC 7517](https://www.rfc-editor.org/rfc/rfc7517) / [7638](https://www.rfc-editor.org/rfc/rfc7638) JWK and thumbprints | Staged key rotation; `kid` is the thumbprint |
-| [RFC 7523](https://www.rfc-editor.org/rfc/rfc7523) `private_key_jwt` | The only client authentication; no shared secrets |
+| [RFC 7517](https://www.rfc-editor.org/rfc/rfc7517) / [7638](https://www.rfc-editor.org/rfc/rfc7638) JWK and thumbprints | The server's `kid` is the thumbprint. Staged rotation, off by default |
+| [RFC 7523](https://www.rfc-editor.org/rfc/rfc7523) `private_key_jwt`, as updated by [RFC 10070](https://datatracker.ietf.org/doc/rfc10070/) | The only client authentication; no shared secrets. `aud` must be the issuer, alone |
 | [RFC 9068](https://www.rfc-editor.org/rfc/rfc9068) JWT access tokens | `at+jwt`, ES256 or RS256 |
 | [RFC 7662](https://www.rfc-editor.org/rfc/rfc7662) Introspection, [RFC 7009](https://www.rfc-editor.org/rfc/rfc7009) Revocation | Owner-scoped; revoking a token withdraws everything delegated from it |
 | [RFC 8707](https://www.rfc-editor.org/rfc/rfc8707) Resource indicators | One `resource` per token |
@@ -199,6 +209,8 @@ and SPIFFE are covered in [docs/prior-art.md](docs/prior-art.md).
   restart, and the server must run as a **single worker process**.
 - **No sender-constrained tokens**, no rate limiting, no dynamic client
   registration.
+- **A delegator cannot say where its authority may be taken.** It bounds the
+  scope and the depth; the target audience is limited only by the registry.
 - It is **not a replacement for Keycloak, Hydra or Authentik**.
 
 ## Tests
@@ -212,44 +224,59 @@ about refusals.
 | `tests/negative` | Bad input is refused, including property-based tests that state rules ("no altered assertion ever verifies") and let Hypothesis look for counter-examples |
 | `tests/interop` | PyJWT, which shares no code with the server, accepts its tokens; both demos run end to end |
 | `tests/differential` | Same requests against a real Keycloak |
-| `tools/mutate.py` | Removes each protection in turn and checks that a test notices. A test that survives its own mutation is decoration |
+| `tools/mutate.py` | Removes a listed set of security checks one at a time — in the verifier, the hop-assertion code, the exchange and the evidence path — and requires a test to notice each. A test that survives its own mutation is decoration |
 
 ```powershell
-.\check.ps1                                   # format, lint, every layer
+.\check.ps1                                   # format, lint, every layer   (./check.sh elsewhere)
 .\.venv\Scripts\python.exe tools\mutate.py    # mutation tests, on a copy of the tree
 ```
 
-Phases 1 to 4 were each reviewed adversarially before the next began, and Phase
-5 records what its own checks turned up. What was found, including the defects
-that were embarrassing, is in [docs/reviews/](docs/reviews/).
+The mutation list is hand-written and covers what it lists, not every line:
+client authentication and token issuance are tested but not mutated by the tool.
 
-## Using the pieces
+Each phase was reviewed adversarially before the next began, and after Phase 5
+the repository was read cold by someone following only this page. What each pass
+found, including the defects that were embarrassing, is in
+[docs/reviews/](docs/reviews/).
 
-Start the server, then look at what it publishes:
+## Using the pieces by hand
 
-```powershell
-$env:STS_CLIENT_REGISTRY_PATH = "clients.json"
-$env:STS_RESOURCE_AUDIENCES = '["https://api.example.com/inventory"]'
-.\.venv\Scripts\python.exe -m uvicorn sts.app:app
-```
-
-`http://localhost:8000/.well-known/oauth-authorization-server` ·
-`/jwks.json` · `/healthz`
-
-It refuses to issue anything until it has been told who its clients are and
-which resources it serves. Both refusals are deliberate —
-[docs/operating.md](docs/operating.md) has every setting and failure mode.
-
-Verify a bundle:
+The demo does these steps for you. To do them yourself, with two terminals:
 
 ```powershell
-.\.venv\Scripts\python.exe -m verifier.verify_chain bundle.json --registry clients.json --issuer https://sts.example.com
+# 1. Three throwaway client key pairs, and a registry of the public halves.
+.\.venv\Scripts\python.exe -m demo.live prepare --registry-dir demo-data --keys-dir demo-data
+
+# 2. The server. It refuses to issue anything until it knows its clients and its resources.
+$env:STS_ISSUER = "http://127.0.0.1:8000"
+$env:STS_CLIENT_REGISTRY_PATH = "demo-data\clients.json"
+$env:STS_RESOURCE_AUDIENCES = '["https://api.local/inventory","https://api.local/orders","https://api.local/billing"]'
+.\.venv\Scripts\python.exe -m uvicorn sts.app:app --port 8000
 ```
+
+```powershell
+# 3. In the second terminal: run the chain against it and keep the evidence.
+.\.venv\Scripts\python.exe -m demo.live run --server http://127.0.0.1:8000 --registry-dir demo-data --keys-dir demo-data --out demo-data
+
+# 4. Verify the evidence yourself. --issuer is the deployment you are auditing.
+.\.venv\Scripts\python.exe -m verifier.verify_chain demo-data\bundle.json --registry demo-data\clients.json --issuer http://127.0.0.1:8000
+```
+
+While the server runs, `http://127.0.0.1:8000/.well-known/oauth-authorization-server`,
+`/jwks.json` and `/healthz` show what it publishes, and its terminal shows the
+audit log: one line per token issued and per request refused, with the reason
+that the HTTP response deliberately leaves out.
+
+To write a client of your own, [docs/protocol.md](docs/protocol.md) lists every
+parameter and claim, and `demo/parties.py` is a working one in under a hundred
+lines. [docs/operating.md](docs/operating.md) covers the settings and the
+failure modes.
 
 ## Where to read next
 
 | If you want | Read |
 |---|---|
+| Every parameter and claim on the wire | [docs/protocol.md](docs/protocol.md) |
 | What RFC 8693 does and does not establish | [docs/spec-notes.md](docs/spec-notes.md) |
 | Which published requirements this meets, and which it does not | [docs/requirements.md](docs/requirements.md) |
 | Why each design decision was made | [docs/adr/](docs/adr/) |

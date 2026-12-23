@@ -45,5 +45,5 @@ property is optional, and an optional audit trail is not an audit trail.
 ## Consequences
 
 - `sts/exchange.py` always calls `build_act_chain`; there is no branch that omits it.
-- `test_an_exchange_records_the_actor_and_keeps_the_subject` and the three-hop
-  test lock the shape in; removing the nesting fails 5 tests.
+- `test_an_exchange_records_the_actor_and_keeps_the_subject` and the chain
+  tests lock the shape in; removing the nesting fails them.

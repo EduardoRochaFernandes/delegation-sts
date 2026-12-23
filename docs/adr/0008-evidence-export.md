@@ -30,8 +30,9 @@ endpoint cannot be used to discover which tokens are real or whose they are.
 assertion for each hop, and the public keys of the clients involved. **No access
 token**, and nothing private. A bundle is meant to be handed to someone else.
 
-**A revoked chain stays exportable**, and the bundle shows the revocation. The
-audit that matters most is the one after something went wrong.
+**A revoked chain stays exportable.** The bundle records the revocation and the
+verifier prints it beside the record. The audit that matters most is the one
+after something went wrong.
 
 **The trust anchor stays outside.** The bundle includes public keys for
 convenience, and the verifier still never uses them (review 0005). It takes
@@ -44,8 +45,10 @@ by the server having thrown it away:
 
 - `/healthz` no longer purges the token store. It is unauthenticated, and a
   health probe that discards records is a way for anyone to erase evidence.
-- The assertion store follows the token store's retention: nothing is discarded
-  before its token expires, and after that only when the store is full.
+- Both stores keep expired records until space is needed, and then give up
+  only the oldest. A client that fills its own quota displaces only its own
+  expired records; the first version of this purged everybody's, so any client
+  could erase the evidence for every other client's chains.
 
 ## Honest limitations
 
