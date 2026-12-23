@@ -104,18 +104,6 @@ class InvalidTarget(OAuthError):
         )
 
 
-class UnsupportedTokenType(OAuthError):
-    """RFC 7009 §2.2.1: the server does not support revoking this token type."""
-
-    def __init__(self, description: str) -> None:
-        super().__init__(
-            "unsupported_token_type",
-            description,
-            status_code=400,
-            reason_code="unsupported_token_type",
-        )
-
-
 class UnsupportedGrantType(OAuthError):
     def __init__(self, grant_type: str) -> None:
         super().__init__(

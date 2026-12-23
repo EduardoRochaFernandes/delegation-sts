@@ -135,13 +135,46 @@ class TokenStore:
         with self._lock:
             return self._purge_locked(now)
 
+    def _drop_locked(self, jti: str) -> None:
+        rec = self._tokens.pop(jti)
+        remaining = self._per_client.get(rec.client_id, 1) - 1
+        if remaining > 0:
+            self._per_client[rec.client_id] = remaining
+        else:
+            self._per_client.pop(rec.client_id, None)
+
+    def _make_room_locked(self, client_id: str, now: datetime) -> None:
+        """Discard as little as will let one more record in.
+
+        Expired records are evidence, so they are kept until the space is
+        needed, and then only the oldest go. A client that fills **its own**
+        quota discards only its own expired records: an earlier version purged
+        every client's, which let any client erase everyone's evidence simply by
+        requesting tokens. Other clients' records are touched only when the
+        whole store is full.
+        """
+        if self._per_client.get(client_id, 0) >= self._max_per_client:
+            own_expired = sorted(
+                (
+                    r
+                    for r in self._tokens.values()
+                    if r.client_id == client_id and r.expires_at <= now
+                ),
+                key=lambda r: r.expires_at,
+            )
+            if own_expired:
+                self._drop_locked(own_expired[0].jti)
+        if len(self._tokens) >= self._max:
+            expired = sorted(
+                (r for r in self._tokens.values() if r.expires_at <= now),
+                key=lambda r: r.expires_at,
+            )
+            if expired:
+                self._drop_locked(expired[0].jti)
+
     def record(self, token: IssuedToken) -> None:
         with self._lock:
-            if (
-                len(self._tokens) >= self._max
-                or self._per_client.get(token.client_id, 0) >= self._max_per_client
-            ):
-                self._purge_locked(token.issued_at)
+            self._make_room_locked(token.client_id, token.issued_at)
 
             if self._per_client.get(token.client_id, 0) >= self._max_per_client:
                 raise TokenStoreFull(

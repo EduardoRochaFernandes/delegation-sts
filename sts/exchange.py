@@ -27,13 +27,15 @@ delegation turns on. See ``docs/adr/0006-who-may-exchange.md``.
 **Scope can only narrow.** The issued scope is bounded by the subject token's
 scope *and* by what the acting client is registered for. Nothing is re-added.
 
-What is still missing, and matters
-----------------------------------
-The ``act`` chain built here is **informational**, exactly as RFC 8693 §4.1
-leaves it: it records who acted, but nothing in the token proves that each hop
-authorised the next. Phase 4 adds signed hop assertions and a hash-linked chain.
-Until then this is a faithful implementation of the standard, including the gap
-the project was started to close.
+**Every hop is proven.** RFC 8693 §4.1 leaves the ``act`` chain informational:
+it records who acted, and nothing shows that each hop authorised the next. Here
+an exchange also needs a delegation assertion signed by the party the chain says
+must authorise it (``sts/delegation.py``, ADR 0007), unless the server has been
+configured not to require one.
+
+**Order of checks.** Everything that can be decided without the delegator's
+signature is decided first, and the assertion is marked as used last, so a
+request refused for an unrelated reason does not spend it.
 """
 
 from __future__ import annotations
@@ -47,6 +49,7 @@ from .config import Settings
 from .delegation import (
     AssertionStore,
     DelegationAssertion,
+    consume_delegation_assertion,
     link_hash,
     verify_delegation_assertion,
 )
@@ -57,10 +60,11 @@ from .errors import (
     InvalidTarget,
     OAuthError,
     ServerError,
+    TemporarilyUnavailable,
 )
 from .keystore import KeyStore
 from .metadata import ACCESS_TOKEN_TYPE, JWT_TOKEN_TYPE
-from .replay import JtiCache
+from .replay import JtiCache, ReplayCacheFull
 from .tokens import IssuedToken, TokenStore, lookup_token
 
 #: Types this server accepts as a ``subject_token`` or ``actor_token``.
@@ -217,6 +221,12 @@ def validate_exchange(
         raise InvalidRequest("subject_token is required", reason_code="subject_token_missing")
     _check_token_type("subject_token_type", subject_token_type, required=True)
     _check_token_type("actor_token_type", actor_token_type, required=actor_token is not None)
+    if actor_token is None and actor_token_type is not None:
+        # RFC 8693 s2.1: actor_token_type "MUST NOT be included otherwise".
+        raise InvalidRequest(
+            "actor_token_type was sent without an actor_token",
+            reason_code="actor_token_type_without_token",
+        )
 
     if requested_token_type is not None and requested_token_type not in ISSUABLE_TOKEN_TYPES:
         raise InvalidRequest(
@@ -234,6 +244,16 @@ def validate_exchange(
         # Indistinguishable from a token that never existed.
         raise InvalidSubjectToken("subject_token is not valid")
 
+    # Entitlement before anything else is said about the request. Checking the
+    # actor token first gave a caller with no right to the subject token a
+    # different answer for a live token than for a dead one.
+    if not _may_exchange(actor, subject):
+        # Deliberately the same answer as an invalid subject token: a caller must
+        # not learn that a token exists but belongs to someone else.
+        raise InvalidSubjectToken(
+            "subject_token is not valid", reason_code="exchange_not_permitted"
+        )
+
     if actor_token is not None:
         # Supported only when it names the caller itself. Accepting an arbitrary
         # actor token would let a client nominate someone else as the actor,
@@ -248,13 +268,6 @@ def validate_exchange(
                 "actor_token must be a valid token issued to the authenticated client",
                 reason_code="actor_token_mismatch",
             )
-
-    if not _may_exchange(actor, subject):
-        # Deliberately the same answer as an invalid subject token: a caller must
-        # not learn that a token exists but belongs to someone else.
-        raise InvalidSubjectToken(
-            "subject_token is not valid", reason_code="exchange_not_permitted"
-        )
 
     if not actor.active:
         raise InvalidSubjectToken("subject_token is not valid", reason_code="actor_inactive")
@@ -288,6 +301,31 @@ def validate_exchange(
             f"{actor.client_id} is the subject of this delegated token and cannot also act on it"
         )
 
+    # RFC 8693 s2.1 defines `resource` as a URI and `audience` as a logical name,
+    # and allows both together. This server has one namespace of targets, the
+    # configured resource identifiers, and accepts either parameter as naming
+    # one of them - but not two different ones, to avoid guessing which wins.
+    #
+    # Resolved before the hop proof is looked at, so that a mistyped target does
+    # not cost the delegator's single-use signature.
+    if resource is not None and audience is not None and resource != audience:
+        raise InvalidTarget("resource and audience disagree; send only one")
+    target = resource if resource is not None else audience
+    allowed = tuple(settings.resource_audiences)
+    if target is None:
+        raise InvalidTarget(
+            "an exchange must name the resource the new token is for; the subject "
+            "token's audience is not reused"
+        )
+    if target not in allowed:
+        raise InvalidTarget("unknown resource")
+    # Opt-in tightening: when a client declares which audiences it may call, it is
+    # held to that list. Left empty, any configured audience is permitted, which
+    # is the behaviour before this existed -- so an existing registry keeps
+    # working, and a careful one can be narrowed.
+    if actor.may_target_audiences and target not in actor.may_target_audiences:
+        raise InvalidTarget("unknown resource")
+
     # --- the hop proof -------------------------------------------------------
     # Who must have signed is decided by the chain, never by the request: for the
     # first hop it is whoever the subject token was issued to; afterwards it is
@@ -307,7 +345,6 @@ def validate_exchange(
             expected_subject=subject.subject,
             expected_parent_hash=subject.chain_hash,
             registry=registry,
-            jti_cache=jti_cache,
             settings=settings,
             now=now,
         )
@@ -335,25 +372,14 @@ def validate_exchange(
 
     granted = _narrow_scope(actor, subject, scope, assertion=assertion)
 
-    # `resource` and `audience` are alternative spellings in RFC 8693 §2.1; this
-    # server accepts either but not both, to avoid guessing which wins.
-    if resource is not None and audience is not None and resource != audience:
-        raise InvalidTarget("resource and audience disagree; send only one")
-    target = resource if resource is not None else audience
-    allowed = tuple(settings.resource_audiences)
-    if target is None:
-        raise InvalidTarget(
-            "an exchange must name the resource the new token is for; the subject "
-            "token's audience is not reused"
-        )
-    if target not in allowed:
-        raise InvalidTarget("unknown resource")
-    # Opt-in tightening: when a client declares which audiences it may call, it is
-    # held to that list. Left empty, any configured audience is permitted, which
-    # is the behaviour before this existed -- so an existing registry keeps
-    # working, and a careful one can be narrowed.
-    if actor.may_target_audiences and target not in actor.may_target_audiences:
-        raise InvalidTarget("unknown resource")
+    # Last: everything about the request is acceptable, so now the assertion is
+    # spent. A replay is refused here.
+    if assertion is not None and jti_cache is not None and assertion_store is not None:
+        try:
+            assertion_store.reserve(now)
+        except ReplayCacheFull as exc:
+            raise TemporarilyUnavailable("assertion_store_full") from exc
+        consume_delegation_assertion(assertion, jti_cache=jti_cache, settings=settings, now=now)
 
     return ExchangeRequest(
         subject=subject,

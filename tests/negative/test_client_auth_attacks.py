@@ -728,3 +728,22 @@ def test_an_assertion_without_iat_is_still_validated(
         claims={"iat": OMIT},
         lifetime_seconds=86_400,
     )
+
+
+def test_a_known_client_with_an_unknown_kid_also_pays_for_a_verification(
+    registered_client, settings, registry, jti_cache, monkeypatch
+) -> None:
+    """Otherwise a real client id with a made-up kid answers faster than an
+    unknown client id, and the difference identifies real clients."""
+    from sts import clientauth
+
+    calls: list[str] = []
+    monkeypatch.setattr(
+        clientauth, "_verify_against_dummy", lambda assertion, alg: calls.append(alg)
+    )
+
+    with pytest.raises(OAuthError) as exc_info:
+        _auth(registered_client, settings, registry, jti_cache, header={"kid": "no-such-key"})
+
+    assert exc_info.value.reason_code == "assertion_kid_unknown"
+    assert calls == ["ES256"], "an unknown kid skipped the dummy verification"

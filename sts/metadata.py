@@ -26,14 +26,6 @@ from .config import SUPPORTED_SIGNING_ALGS, Settings
 ACCESS_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:access_token"  # noqa: S105
 JWT_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:jwt"  # noqa: S105
 
-#: Scopes understood by the demo resource server. Real deployments replace this.
-DEFAULT_SCOPES: tuple[str, ...] = (
-    "inventory.read",
-    "inventory.write",
-    "orders.read",
-    "orders.write",
-)
-
 #: Endpoint members whose presence requires companion authentication members,
 #: mapped to the prefix RFC 8414 uses for those members.
 _AUTHENTICATED_ENDPOINTS: Mapping[str, str] = {
@@ -55,6 +47,7 @@ def authorization_server_metadata(
     *,
     endpoints: Mapping[str, str],
     grant_types: Sequence[str] | None = None,
+    scopes: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Build the metadata document.
 
@@ -87,7 +80,8 @@ def authorization_server_metadata(
         # Those modes only have meaning at an authorization endpoint.
         "response_modes_supported": [],
         "code_challenge_methods_supported": [],
-        "scopes_supported": list(DEFAULT_SCOPES),
+        # The scopes some registered client may actually hold, not a wish list.
+        "scopes_supported": sorted(scopes),
         "service_documentation": settings.service_documentation,
     }
 
@@ -108,6 +102,11 @@ def authorization_server_metadata(
         # Informational, not defined by RFC 8414: which RFC 8693 token types the
         # exchange endpoint accepts as subject or actor tokens.
         doc["subject_token_types_supported"] = [ACCESS_TOKEN_TYPE, JWT_TOKEN_TYPE]
+        # Also this server's own, so that a client can discover that an exchange
+        # needs a signed hop assertion, and what kind (docs/protocol.md).
+        doc["delegation_assertion_required"] = settings.require_delegation_assertions
+        doc["delegation_assertion_typ"] = "dlg+jwt"
+        doc["delegation_assertion_signing_alg_values_supported"] = list(SUPPORTED_SIGNING_ALGS)
         doc["actor_token_types_supported"] = [ACCESS_TOKEN_TYPE, JWT_TOKEN_TYPE]
 
     return doc

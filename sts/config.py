@@ -49,9 +49,6 @@ class Settings(BaseSettings):
     #: there is no refresh token in scope.
     access_token_ttl_seconds: int = 300
 
-    #: Maximum number of delegation hops permitted in a chain (Phase 3+).
-    max_delegation_depth: int = 3
-
     #: Tolerance applied to ``iat``/``nbf``/``exp`` when validating inbound
     #: assertions, to absorb clock drift between clients and the STS.
     clock_skew_seconds: int = 60
@@ -65,6 +62,15 @@ class Settings(BaseSettings):
     #: least the JWKS cache lifetime, or a verifier holding a cached JWKS will
     #: not know the new ``kid`` and will reject otherwise-valid tokens.
     key_staging_seconds: int = 600
+
+    #: How often the signing key is replaced. 0 disables rotation, which is the
+    #: default: with keys in process memory a restart rotates them anyway. When
+    #: set, a new key is published this long after the active one started
+    #: signing, and takes over ``key_staging_seconds`` later.
+    key_rotation_interval_seconds: int = 0
+
+    #: Level of the ``sts`` logger, which carries the audit trail (``sts.audit``).
+    log_level: str = "INFO"
 
     #: Cache lifetimes advertised on the discovery responses.
     jwks_cache_max_age_seconds: int = 300
@@ -188,6 +194,16 @@ class Settings(BaseSettings):
                 f"got {self.key_retirement_grace_seconds}; a shorter grace strands tokens "
                 "that are still valid when their signing key stops being published"
             )
+        if self.key_rotation_interval_seconds < 0:
+            raise ValueError("key_rotation_interval_seconds must not be negative")
+        if 0 < self.key_rotation_interval_seconds <= self.key_staging_seconds:
+            raise ValueError(
+                "key_rotation_interval_seconds must be longer than key_staging_seconds "
+                f"({self.key_staging_seconds}), or a new key would be due before the "
+                "previous one had finished staging"
+            )
+        if self.log_level.upper() not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
+            raise ValueError(f"log_level {self.log_level!r} is not a logging level")
         if self.key_staging_seconds < self.jwks_cache_max_age_seconds:
             raise ValueError(
                 "key_staging_seconds must be at least jwks_cache_max_age_seconds "

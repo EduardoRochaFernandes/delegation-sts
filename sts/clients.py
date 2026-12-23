@@ -111,7 +111,21 @@ def _build_key_set(client_id: str, raw_keys: Any) -> KeySet:
     for key in key_set.keys:
         if key.is_private:
             raise ClientRegistryError(f"{client_id}: imported key is private")
+        if key.key_type == "RSA":
+            bits = key.as_dict().get("n", "")
+            modulus_bits = len(_b64url_decode(bits)) * 8
+            if modulus_bits < MIN_RSA_BITS:
+                raise ClientRegistryError(
+                    f"{client_id}: RSA key {key.kid!r} is {modulus_bits} bits; "
+                    f"at least {MIN_RSA_BITS} are required"
+                )
     return key_set
+
+
+def _b64url_decode(value: str) -> bytes:
+    import base64
+
+    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
 
 
 #: RFC 6749 §3.3 scope-token syntax, enforced at load so a registry cannot define
@@ -174,7 +188,52 @@ def _build_audiences(client_id: str, raw: Any) -> frozenset[str]:
     return frozenset(out)
 
 
+#: Every member a registry entry may have. Anything else is refused: a
+#: misspelt `may_introspect` or `serves_audience` would otherwise be ignored and
+#: leave the client with a default nobody chose.
+_KNOWN_FIELDS = frozenset(
+    {
+        "name",
+        "kind",
+        "allowed_scopes",
+        "max_delegation_depth",
+        "active",
+        "jwks",
+        "may_introspect",
+        "serves_audiences",
+        "may_target_audiences",
+    }
+)
+
+#: Smallest RSA modulus accepted for a client key.
+MIN_RSA_BITS = 2048
+
+
+def _strict_depth(client_id: str, entry: Mapping[str, Any]) -> int:
+    value = entry.get("max_delegation_depth", 0)
+    # bool is an int in Python; "3" and 2.9 would both pass through int().
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ClientRegistryError(
+            f"{client_id}: max_delegation_depth must be a whole number, not {value!r}"
+        )
+    return value
+
+
 def _build_client(client_id: str, entry: Mapping[str, Any]) -> Client:
+    if not isinstance(client_id, str) or not client_id.strip() or client_id != client_id.strip():
+        raise ClientRegistryError(f"client_id {client_id!r} is empty or padded with whitespace")
+    if client_id.startswith("dlg:"):
+        raise ClientRegistryError(
+            f"client_id {client_id!r}: ids beginning 'dlg:' are reserved for the server's "
+            "own bookkeeping of delegation assertions"
+        )
+    if not isinstance(entry, Mapping):
+        raise ClientRegistryError(f"{client_id}: entry must be an object")
+    unknown = sorted(set(entry) - _KNOWN_FIELDS - {k for k in entry if k.startswith("_")})
+    if unknown:
+        raise ClientRegistryError(
+            f"{client_id}: unknown field(s) {unknown}; known fields are {sorted(_KNOWN_FIELDS)}"
+        )
     try:
         kind = ClientKind(entry.get("kind", ClientKind.SERVICE))
     except ValueError as exc:
@@ -187,7 +246,7 @@ def _build_client(client_id: str, entry: Mapping[str, Any]) -> Client:
         name=str(entry.get("name", client_id)),
         kind=kind,
         allowed_scopes=_build_scopes(client_id, entry.get("allowed_scopes", [])),
-        max_delegation_depth=int(entry.get("max_delegation_depth", 0)),
+        max_delegation_depth=_strict_depth(client_id, entry),
         active=_strict_bool(client_id, entry, "active", default=True),
         jwks=_build_key_set(client_id, entry.get("jwks")),
         may_introspect=_strict_bool(client_id, entry, "may_introspect", default=False),

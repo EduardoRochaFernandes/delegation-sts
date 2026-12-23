@@ -1,11 +1,15 @@
-"""FastAPI application.
+"""The HTTP surface.
 
-Phase 1a served discovery. Phase 1b added ``private_key_jwt`` client
-authentication. Phase 2 issues RFC 9068 access tokens for the
-``client_credentials`` grant, and answers introspection (RFC 7662) and
-revocation (RFC 7009).
+    GET  /.well-known/oauth-authorization-server   RFC 8414 metadata
+    GET  /jwks.json                                the server's public keys
+    POST /token        client_credentials, and RFC 8693 token exchange
+    POST /introspect   RFC 7662
+    POST /revoke       RFC 7009
+    POST /evidence     the evidence bundle behind a token (ADR 0008)
+    GET  /healthz      counters; read-only
 
-The metadata document is built from the endpoints registered here and the grant
+Every POST endpoint authenticates its caller with ``private_key_jwt``. The
+metadata document is built from the endpoints registered here and the grant
 types actually implemented, so it cannot describe capabilities the server does
 not have.
 """
@@ -14,22 +18,23 @@ from __future__ import annotations
 
 import logging
 import os
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
-from fastapi import FastAPI, Form, Request, Response
+from fastapi import Depends, FastAPI, Form, Request, Response
 from fastapi.responses import JSONResponse
 
+from . import __version__
 from .clientauth import authenticate_client
 from .clients import Client, ClientRegistry
 from .config import TOKEN_EXCHANGE_GRANT, Settings
 from .delegation import AssertionStore
-from .errors import InvalidRequest, OAuthError, UnsupportedGrantType
+from .errors import InvalidRequest, OAuthError, TemporarilyUnavailable, UnsupportedGrantType
 from .evidence import build_bundle
 from .exchange import validate_exchange
 from .keystore import KeyStore
 from .metadata import ACCESS_TOKEN_TYPE, authorization_server_metadata
-from .replay import JtiCache
+from .replay import JtiCache, ReplayCacheFull
 from .tokens import (
     TokenStore,
     introspection_response,
@@ -48,8 +53,8 @@ CLIENT_CREDENTIALS_GRANT = "client_credentials"  # noqa: S105
 #: Grant types actually implemented.
 SUPPORTED_GRANT_TYPES: tuple[str, ...] = (CLIENT_CREDENTIALS_GRANT, TOKEN_EXCHANGE_GRANT)
 
-#: Token type hints this server understands (RFC 7009 §2.1). Refresh tokens do
-#: not exist here, so asking to revoke one is an error rather than a no-op.
+#: Token type hints this server understands (RFC 7009 §2.1). A hint is only a
+#: hint: an unrecognised one is logged and the token is looked up anyway.
 SUPPORTED_TOKEN_TYPE_HINTS: tuple[str, ...] = ("access_token",)
 
 logger = logging.getLogger("sts")
@@ -75,6 +80,39 @@ def _warn_if_multiprocess() -> None:
                 "disagree about all three and revocation would not work. Run a single "
                 "worker, or implement shared state first (see docs/threat-model.md)."
             )
+
+
+def configure_logging(level: str = "INFO") -> None:
+    """Give the ``sts`` logger somewhere to write.
+
+    The wire errors are deliberately uninformative, and the reason for each
+    refusal is in ``sts.audit``. Under a bare ``uvicorn sts.app:app`` nothing
+    configures that logger, so every audit line was silently dropped: the
+    documents pointed operators at a log that did not exist. Only the ``sts``
+    logger is touched, and only if nobody has configured it already.
+    """
+    if not logger.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+        logger.addHandler(handler)
+        logger.propagate = False
+    logger.setLevel(level.upper())
+
+
+async def _reject_repeated_parameters(request: Request) -> None:
+    """RFC 6749 s3.2: request parameters MUST NOT be included more than once.
+
+    Without this the last value silently won, so two parties reading the same
+    request could disagree about which resource or token it named.
+    """
+    form = await request.form()
+    keys = [key for key, _ in form.multi_items()]
+    repeated = sorted({key for key in keys if keys.count(key) > 1})
+    if repeated:
+        raise InvalidRequest(
+            f"parameter(s) sent more than once: {', '.join(repeated)}",
+            reason_code="parameter_repeated",
+        )
 
 
 def create_app(
@@ -118,9 +156,23 @@ def create_app(
 
     app = FastAPI(
         title="Delegation STS",
-        version="0.5.0",
+        version=__version__,
         description="A Security Token Service for non-human identities.",
+        # No interactive documentation or schema on a token service: it is
+        # unauthenticated surface that describes every parameter to anyone.
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        dependencies=[Depends(_reject_repeated_parameters)],
     )
+    rotation_interval = timedelta(seconds=settings.key_rotation_interval_seconds)
+    staging = timedelta(seconds=settings.key_staging_seconds)
+
+    def _maintain_keys() -> None:
+        done = keystore.maintain(rotation_interval=rotation_interval, staging=staging)
+        if done:
+            audit.info("signing_key_%s active_kid=%s", done, keystore.active().kid)
+
     app.state.settings = settings
     app.state.keystore = keystore
     app.state.registry = registry
@@ -166,13 +218,21 @@ def create_app(
     def metadata() -> JSONResponse:
         return JSONResponse(
             authorization_server_metadata(
-                settings, endpoints=endpoints, grant_types=SUPPORTED_GRANT_TYPES
+                settings,
+                endpoints=endpoints,
+                grant_types=SUPPORTED_GRANT_TYPES,
+                scopes={
+                    scope
+                    for client_id in registry.client_ids()
+                    for scope in registry.get(client_id).allowed_scopes  # type: ignore[union-attr]
+                },
             ),
             headers={"Cache-Control": f"public, max-age={settings.metadata_cache_max_age_seconds}"},
         )
 
     @app.get("/jwks.json")
     def jwks() -> JSONResponse:
+        _maintain_keys()
         keystore.expire_due()
         return JSONResponse(
             keystore.public_jwks(),
@@ -201,6 +261,7 @@ def create_app(
         must not be able to learn which grants exist by probing.
         """
         client = _authenticate(client_assertion, client_assertion_type, client_id)
+        _maintain_keys()
 
         if grant_type == TOKEN_EXCHANGE_GRANT:
             return _exchange(
@@ -284,14 +345,19 @@ def create_app(
         if request.assertion is not None and request.chain_hash is not None:
             # Appended only once the hop has verified, so the store holds
             # evidence rather than attempts.
-            assertion_store.record(
-                request.chain_hash,
-                request.assertion,
-                # The exchanged token never outlives its subject, so this is
-                # the latest moment any token built on this hop can be live.
-                retain_until=request.subject.expires_at,
-                now=now,
-            )
+            try:
+                assertion_store.record(
+                    request.chain_hash,
+                    request.assertion,
+                    # The exchanged token never outlives its subject, so this is
+                    # the latest moment any token built on this hop can be live.
+                    retain_until=request.subject.expires_at,
+                    now=now,
+                )
+            except ReplayCacheFull as exc:
+                # Full of evidence that is still live. A capacity limit, so 503
+                # like the other stores - it used to escape as a bare 500.
+                raise TemporarilyUnavailable("assertion_store_full") from exc
         access_token, record = issue_exchanged_token(
             settings=settings,
             keystore=keystore,
@@ -474,7 +540,9 @@ def create_app(
 
 def _default_app() -> FastAPI:
     _warn_if_multiprocess()
-    return create_app()
+    settings = Settings()
+    configure_logging(settings.log_level)
+    return create_app(settings)
 
 
 app = _default_app()

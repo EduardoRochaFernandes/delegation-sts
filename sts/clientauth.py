@@ -307,7 +307,14 @@ def _authenticate_claimed(
         _verify_against_dummy(client_assertion, alg)
         raise InvalidClient("client_unknown_or_inactive")
 
-    verified = _verify(client_assertion, _select_key(client, kid), alg)
+    try:
+        key = _select_key(client, kid)
+    except InvalidClient:
+        # Same reasoning as for an unknown client: without this, a real client
+        # id with a made-up kid answers faster than an unknown client id does.
+        _verify_against_dummy(client_assertion, alg)
+        raise
+    verified = _verify(client_assertion, key, alg)
 
     # Re-check against the verified payload: the values used to pick the key came
     # from unverified input and must not be trusted afterwards.

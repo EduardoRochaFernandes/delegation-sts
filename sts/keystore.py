@@ -153,6 +153,8 @@ class _Entry:
     private_key: AnyKey
     public_key: AnyKey
     retiring_until: datetime | None = None
+    #: When this key started signing. ``None`` until it has.
+    activated_at: datetime | None = None
 
     def snapshot(self) -> KeyRecord:
         return KeyRecord(
@@ -226,7 +228,7 @@ class KeyStore:
     def alg(self) -> str:
         return self._alg
 
-    def _new_entry_locked(self, status: KeyStatus) -> _Entry:
+    def _new_entry_locked(self, status: KeyStatus, now: datetime | None = None) -> _Entry:
         private = _generate(self._alg)
         kid = private.thumbprint()
         if kid in self._entries:
@@ -239,7 +241,7 @@ class KeyStore:
             status=status,
             # Taken after generation, which for RSA is slow, so the timestamp
             # reflects when the key entered the store rather than when work began.
-            created_at=datetime.now(UTC),
+            created_at=now or datetime.now(UTC),
             private_key=private,
             public_key=_public_only(private, kid, self._alg),
         )
@@ -277,26 +279,62 @@ class KeyStore:
     def publish_next(self) -> KeyRecord:
         """Generate a key and publish it as PENDING, without signing anything yet."""
         with self._lock:
-            if any(e.status is KeyStatus.PENDING for e in self._entries.values()):
-                raise KeyStoreError("a pending key already exists; promote or retire it first")
-            return self._new_entry_locked(KeyStatus.PENDING).snapshot()
+            return self._publish_next_locked().snapshot()
 
-    def promote_next(self) -> KeyRecord:
+    def _publish_next_locked(self, now: datetime | None = None) -> _Entry:
+        if any(e.status is KeyStatus.PENDING for e in self._entries.values()):
+            raise KeyStoreError("a pending key already exists; promote or retire it first")
+        return self._new_entry_locked(KeyStatus.PENDING, now)
+
+    def promote_next(self, now: datetime | None = None) -> KeyRecord:
         """Promote the PENDING key to ACTIVE and demote the current ACTIVE key."""
+        with self._lock:
+            return self._promote_next_locked(now or datetime.now(UTC)).snapshot()
+
+    def _promote_next_locked(self, now: datetime) -> _Entry:
+        pending = next((e for e in self._entries.values() if e.status is KeyStatus.PENDING), None)
+        if pending is None:
+            raise KeyStoreError("no pending key to promote; call publish_next() first")
+        for entry in self._entries.values():
+            if entry.status is KeyStatus.ACTIVE:
+                entry.status = KeyStatus.RETIRING
+                entry.retiring_until = now + self._grace
+        pending.status = KeyStatus.ACTIVE
+        pending.activated_at = now
+        self._enforce_cap_locked()
+        return pending
+
+    def maintain(
+        self,
+        now: datetime | None = None,
+        *,
+        rotation_interval: timedelta | None,
+        staging: timedelta,
+    ) -> str | None:
+        """Advance rotation if it is due. Returns what was done, if anything.
+
+        Called from the request path, so rotation needs no scheduler: a key that
+        has signed for ``rotation_interval`` gets a successor published, and the
+        successor takes over once it has been published for ``staging`` - long
+        enough for every cached JWKS to have picked it up. ``None`` disables it.
+        """
+        now = _require_aware(now or datetime.now(UTC))
+        if not rotation_interval:
+            return None
         with self._lock:
             pending = next(
                 (e for e in self._entries.values() if e.status is KeyStatus.PENDING), None
             )
-            if pending is None:
-                raise KeyStoreError("no pending key to promote; call publish_next() first")
-            now = datetime.now(UTC)
-            for entry in self._entries.values():
-                if entry.status is KeyStatus.ACTIVE:
-                    entry.status = KeyStatus.RETIRING
-                    entry.retiring_until = now + self._grace
-            pending.status = KeyStatus.ACTIVE
-            self._enforce_cap_locked()
-            return pending.snapshot()
+            if pending is not None:
+                if now - pending.created_at >= staging:
+                    self._promote_next_locked(now)
+                    return "promoted"
+                return None
+            active = next(e for e in self._entries.values() if e.status is KeyStatus.ACTIVE)
+            if now - (active.activated_at or active.created_at) >= rotation_interval:
+                self._publish_next_locked(now)
+                return "published"
+            return None
 
     def rotate_immediately(self) -> KeyRecord:
         """Generate a key and activate it in one step.

@@ -61,7 +61,7 @@ from joserfc.jws import extract_compact
 
 from .clients import Client, ClientRegistry
 from .config import SUPPORTED_SIGNING_ALGS, Settings
-from .errors import OAuthError
+from .errors import OAuthError, TemporarilyUnavailable
 from .replay import MAX_JTI_LENGTH, JtiCache, ReplayCacheFull
 
 #: ``typ`` required in a delegation assertion's header. Distinct from ``at+jwt``
@@ -175,16 +175,31 @@ class AssertionStore:
                 # Two different assertions producing one chain hash would be a
                 # SHA-256 collision; refuse rather than silently overwrite evidence.
                 raise ReplayCacheFull(f"chain hash collision for {chain_hash!r}")
-            if existing is None and len(self._by_chain_hash) >= self._max:
-                moment = now or datetime.now(UTC)
-                for stale in [h for h, until in self._retain_until.items() if until <= moment]:
-                    del self._by_chain_hash[stale]
-                    del self._retain_until[stale]
-                if len(self._by_chain_hash) >= self._max:
-                    raise ReplayCacheFull("assertion store is full")
+            if existing is None:
+                self._make_room_locked(now or datetime.now(UTC))
             self._by_chain_hash[chain_hash] = assertion
             if retain_until is not None:
                 self._retain_until[chain_hash] = retain_until
+
+    def _make_room_locked(self, moment: datetime) -> None:
+        if len(self._by_chain_hash) < self._max:
+            return
+        expired = sorted((until, h) for h, until in self._retain_until.items() if until <= moment)
+        if not expired:
+            raise ReplayCacheFull("assertion store is full")
+        # The oldest one only: evidence is kept as long as there is room.
+        del self._by_chain_hash[expired[0][1]]
+        del self._retain_until[expired[0][1]]
+
+    def reserve(self, now: datetime | None = None) -> None:
+        """Make sure one more assertion can be recorded, or raise.
+
+        Called before an assertion is marked as used, so that a store full of
+        live evidence refuses the exchange without spending the delegator's
+        signature.
+        """
+        with self._lock:
+            self._make_room_locked(now or datetime.now(UTC))
 
     def get(self, chain_hash: str) -> DelegationAssertion | None:
         with self._lock:
@@ -220,15 +235,19 @@ def verify_delegation_assertion(
     expected_subject: str,
     expected_parent_hash: str | None,
     registry: ClientRegistry,
-    jti_cache: JtiCache,
     settings: Settings,
     now: datetime,
 ) -> DelegationAssertion:
-    """Verify one hop, or raise.
+    """Verify one hop, or raise. Does **not** mark the assertion as used.
 
     Everything the caller could choose is checked against what the server already
     knows: the delegator is determined by the chain, not by the assertion, and the
     parent hash must match this exact chain.
+
+    Single use is enforced separately, by ``consume_delegation_assertion``, once
+    every other check on the request has passed. Consuming it here meant that a
+    request refused afterwards for an unrelated reason - a mistyped resource -
+    had already burned the delegator's signature.
     """
     if not assertion:
         raise InvalidDelegation("delegation_missing")
@@ -330,14 +349,6 @@ def verify_delegation_assertion(
     if not isinstance(jti, str) or not jti or len(jti) > MAX_JTI_LENGTH:
         raise InvalidDelegation("delegation_jti_invalid")
 
-    # One assertion authorises one exchange.
-    try:
-        first_use = jti_cache.claim(f"dlg:{delegator.client_id}", jti, expires_at + skew, now=now)
-    except ReplayCacheFull as exc:
-        raise InvalidDelegation("delegation_replay_cache_full") from exc
-    if not first_use:
-        raise InvalidDelegation("delegation_replayed")
-
     return DelegationAssertion(
         jti=jti,
         delegator=delegator.client_id,
@@ -350,3 +361,26 @@ def verify_delegation_assertion(
         expires_at=expires_at,
         raw=assertion,
     )
+
+
+def consume_delegation_assertion(
+    assertion: DelegationAssertion, *, jti_cache: JtiCache, settings: Settings, now: datetime
+) -> None:
+    """Mark a verified assertion as used. One assertion authorises one exchange.
+
+    Called last, after everything else about the request has been accepted.
+    """
+    skew = timedelta(seconds=settings.clock_skew_seconds)
+    try:
+        first_use = jti_cache.claim(
+            # Client ids beginning "dlg:" are refused by the registry, so this
+            # namespace cannot collide with a client's own assertion ids.
+            f"dlg:{assertion.delegator}",
+            assertion.jti,
+            assertion.expires_at + skew,
+            now=now,
+        )
+    except ReplayCacheFull as exc:
+        raise TemporarilyUnavailable("delegation_replay_cache_full") from exc
+    if not first_use:
+        raise InvalidDelegation("delegation_replayed")
