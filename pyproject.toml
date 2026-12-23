@@ -1,5 +1,6 @@
 [build-system]
-requires = ["setuptools>=75"]
+# 77 is the first setuptools that reads the SPDX `license` field below (PEP 639).
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,6 +8,8 @@ name = "delegation-sts"
 version = "0.5.0"
 description = "A Security Token Service for non-human identities, with a verifiable delegation chain."
 requires-python = ">=3.12"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 dependencies = [
     "fastapi>=0.115",
     "uvicorn[standard]>=0.32",

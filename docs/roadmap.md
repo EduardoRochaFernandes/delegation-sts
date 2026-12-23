@@ -64,5 +64,5 @@ delegation chain and their tests ([ADR 0001](adr/0001-no-authorization-endpoint.
 4. **An audit-only credential** for exporting evidence.
 5. **Publishing chain heads outside the server**, which would turn "tampering is
    detectable by someone holding the assertions" into "detectable by anyone".
-6. **Per-audience introspection rights**, a lock file and pinned build inputs,
-   and a licence.
+6. **Per-audience introspection rights**, and a lock file with pinned build
+   inputs.

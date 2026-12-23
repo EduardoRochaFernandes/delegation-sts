@@ -117,7 +117,6 @@ These are real and must not be presented as solved.
 | **A client exchanging its own root token authorises itself** | It holds the token and it is the party that must sign, so `sub` and `act` name the same client. It gains nothing it could not request directly | Accepted; ADR 0006 |
 | **Revoking someone else's token answers 200** | RFC 7009 §2.1 says such a request is refused and the client informed. Here it is silently ignored, because saying so confirms the token exists | Deliberate deviation |
 | **Supply chain** | No lock file: dependencies are lower bounds, so a fresh install may get versions never tested here, and warnings-as-errors means a new upstream deprecation can turn the suite red. CI actions and container images are pinned by tag, not digest. No dependency audit runs | Not done |
-| **No licence** | The repository has no LICENSE file, so nobody else has the right to use the code | To be decided |
 | **Evidence does not survive a restart, or sustained pressure** | Records are in process memory. A restart loses them, and once a store is full the oldest expired records go first. A bundle must be exported while the issuing process is alive and before then | Consistent with the signing keys; documented in `operating.md` |
 | **An auditor needs a client's token-holder, or a `may_introspect` client, to obtain a bundle** | There is no separate auditor role or audit-only credential | Accepted; ADR 0008 |
 | Only one `aud` value per token | A client needing two services requests two tokens | Deliberate narrowing, ADR 0004 |

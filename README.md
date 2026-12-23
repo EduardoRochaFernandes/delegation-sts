@@ -285,6 +285,13 @@ failure modes.
 | The phases and what each delivered | [docs/roadmap.md](docs/roadmap.md) |
 | A five-minute walkthrough to present | [docs/demo-script.md](docs/demo-script.md) |
 
+## Licence
+
+[Apache License 2.0](LICENSE). Chosen over MIT for its explicit patent grant:
+this repository contains a mechanism of its own, and anyone building on it
+should not have to wonder. It is also the licence of most of the identity
+software this sits beside.
+
 ## Layout
 
 ```
