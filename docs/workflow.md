@@ -94,7 +94,7 @@ rule, build the fixture so that *only* that rule can make it pass.
 ### What the harness can and cannot tell you
 
 `tools/mutate.py` reports four outcomes per protection. At the end of Phase 5:
-55 mutations, 49 killed, 6 equivalent, none surviving.
+57 mutations, 51 killed, 6 equivalent, none surviving.
 
 - **killed** — a test fails when the check is removed, and the harness names it.
   The protection is tested.
@@ -118,9 +118,9 @@ on a copy and reads the exit status. See [review 0006](reviews/0006-phase-5.md).
 
 ### Mutate a copy, never the working tree
 
-At Phase 3 the review was told to mutate project files in place and restore
-them afterwards. It did exactly that — and because the author kept running the
-suite at the same time, the two raced. The result looked like an intermittent
+At Phase 3 the review mutated project files in place and restored them
+afterwards — and because the suite was being run at the same time, the two
+raced. The result looked like an intermittent
 failure in the cycle rule: the same test passed alone, failed in the full suite,
 and a different test failed on each run. There was no such bug. `sts/exchange.py`
 simply had `if actor.client_id in actors:` rewritten to `if False:` at the moment

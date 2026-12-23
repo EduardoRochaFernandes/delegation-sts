@@ -5,8 +5,8 @@ The question this document exists to answer is the uncomfortable one:
 > Macaroons and biscuit tokens already do attenuation and offline verification of
 > a credential chain. Why implement this inside OAuth 2.0 instead of using them?
 
-Answering it badly — or not at all — is the fastest way to lose an argument with
-someone who knows this field.
+A project in this space that cannot answer it has not understood its own
+neighbourhood.
 
 ## The short answer
 
@@ -82,9 +82,9 @@ Marked honestly rather than asserted:
 - Whether either scheme has an extension that *does* name the next holder. If one
   does, the "short answer" above needs revising, not defending.
 
-**Do not present the table as settled.** Read the macaroons paper and the biscuit
-specification, then delete this subsection and state the rows as facts — or
-correct them.
+**The table above is therefore not settled.** Until the macaroons paper and the
+Biscuit specification have been read against it, those two rows are a working
+understanding, not a finding.
 
 ## Other things in the neighbourhood
 
@@ -96,15 +96,15 @@ correct them.
 | **Entra Agent ID / Agent 365** | Registers and governs Microsoft-platform agents; sponsors, expiry, access packages | Product-level governance inside one vendor's tenant, not a protocol mechanism. Does not produce an artefact a third party can verify |
 | **`draft-oauth-ai-agents-on-behalf-of-user`** | IETF draft: extends the authorization code flow so a **user** can consent to an agent acting for them | **Solves a different problem.** It is front-channel and user-consent-driven; this project is back-channel, machine-to-machine, with no user present. It introduces `requested_actor` and `actor_token` — **not** signed hop assertions or chain hashing. So this project is not aligned with it, and should not claim to be. Draft-01 states it expires 9 November 2025, so it is also stale |
 
-## What this means for how the project is described
+## What this means for what the project claims
 
-1. **Never say "standard".** `dlg+jwt` and the `dlg` claim are this project's
+1. **It is not a standard.** `dlg+jwt` and the `dlg` claim are this project's
    invention. They are informed by R12 of the gap analysis, not specified by it.
-2. **Never say "novel" either**, until the two unchecked rows above are checked.
+2. **It is not claimed to be novel**, at least until the unchecked rows above are checked.
    The honest claim is narrower and still worth making: *a working implementation
    of delegation provenance inside the OAuth machinery that real deployments
    already run, in a place the RFCs leave open.*
-3. **Lead with the gap analysis, not with the mechanism.** R12 with five of seven
+3. **The gap analysis comes first, the mechanism second.** R12 with five of seven
    sub-requirements unmet is the justification; the signed assertion is just one
    way to meet it.
 

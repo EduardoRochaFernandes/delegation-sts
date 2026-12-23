@@ -350,6 +350,18 @@ MUTATIONS: dict[str, list[Mutation]] = {
     ],
     "exchange": [
         Mutation(
+            "subject-ancestry-is-live",
+            EXCHANGE,
+            "    if subject is None or not store.is_active(subject.jti, now):",
+            "    if subject is None or not subject.is_active_at(now):",
+        ),
+        Mutation(
+            "actor-token-ancestry-is-live",
+            EXCHANGE,
+            "            or not store.is_active(presented.jti, now)",
+            "            or not presented.is_active_at(now)",
+        ),
+        Mutation(
             "proof-required",
             EXCHANGE,
             "    if settings.require_delegation_assertions:",

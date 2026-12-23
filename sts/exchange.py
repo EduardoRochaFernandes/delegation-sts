@@ -226,7 +226,11 @@ def validate_exchange(
         )
 
     subject = lookup_token(subject_token, settings=settings, keystore=keystore, store=store)
-    if subject is None or not subject.is_active_at(now):
+    # `store.is_active` walks the whole ancestry: a token derived from a revoked
+    # or expired one is dead too. Checking only the token's own record here let a
+    # child of a revoked root go on minting new tokens, while introspection
+    # correctly reported that same child as inactive.
+    if subject is None or not store.is_active(subject.jti, now):
         # Indistinguishable from a token that never existed.
         raise InvalidSubjectToken("subject_token is not valid")
 
@@ -237,7 +241,7 @@ def validate_exchange(
         presented = lookup_token(actor_token, settings=settings, keystore=keystore, store=store)
         if (
             presented is None
-            or not presented.is_active_at(now)
+            or not store.is_active(presented.jti, now)
             or presented.client_id != actor.client_id
         ):
             raise InvalidRequest(

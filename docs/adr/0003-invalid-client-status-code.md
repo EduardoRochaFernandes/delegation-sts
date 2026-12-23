@@ -32,4 +32,4 @@ Option 1 says something true with no invented ceremony. Option 2 satisfies the l
 
 ## Honest limitation
 
-This diverges from common practice, and an interviewer may well expect 401. The defence is the RFC text above, not preference — and if a profile this server later follows mandates 401, add the challenge header and supersede this ADR rather than editing it.
+This diverges from common practice, and a reader may well expect 401. The defence is the RFC text above, not preference — and if a profile this server later follows mandates 401, add the challenge header and supersede this ADR rather than editing it.

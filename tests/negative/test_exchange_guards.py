@@ -482,3 +482,92 @@ def test_the_generic_jwt_type_is_no_longer_offered_as_a_requested_type(world) ->
             requested_token_type="urn:ietf:params:oauth:token-type:jwt",
         )
     assert exc_info.value.reason_code == "requested_token_type_unsupported"
+
+
+# --- revocation reaches the exchange endpoint, not only introspection ----------
+#
+# The test above checks the store and introspection, and it passed while a
+# revoked chain could still be extended: the exchange looked only at the subject
+# token's own record. These go through HTTP, where the defect was.
+
+
+def _exchange_over_http(chain, actor, subject_token, proof, resource, **extra):
+    from sts.config import TOKEN_EXCHANGE_GRANT
+
+    body = actor.form(chain["settings"], grant_type=TOKEN_EXCHANGE_GRANT)
+    body.update(
+        {
+            "subject_token": subject_token,
+            "subject_token_type": ACCESS_TOKEN_TYPE,
+            "resource": resource,
+            "delegation_assertion": proof,
+        }
+    )
+    body.update(extra)
+    return chain["http"].post("/token", data=body)
+
+
+def test_a_token_derived_from_a_revoked_one_cannot_be_exchanged() -> None:
+    """Revoking the root must stop the chain growing, not just mark it inactive."""
+    from ..chains import build_chain, claims_of  # noqa: TID252
+
+    chain = build_chain()
+    root, child, _ = chain["tokens"]
+    agent, frontend, backend = (chain["clients"][n] for n in ("agent", "frontend", "backend"))
+    settings = chain["settings"]
+
+    def attempt():
+        proof = frontend.delegation_assertion(
+            settings,
+            to="backend",
+            subject="agent",
+            scope="read",
+            parent_hash=claims_of(child)["chain_hash"],
+        )
+        return _exchange_over_http(chain, backend, child, proof, THIRD_RESOURCE)
+
+    assert attempt().status_code == 200, "the chain must be extensible before revocation"
+
+    revoked = chain["http"].post("/revoke", data={**agent.form(settings), "token": root})
+    assert revoked.status_code == 200
+
+    refused = attempt()
+    unknown = _exchange_over_http(chain, backend, "not.a.token", "x.y.z", THIRD_RESOURCE)
+    assert refused.status_code == 400
+    assert "access_token" not in refused.json()
+    assert refused.json() == unknown.json(), "a revoked ancestor must look like no token at all"
+
+
+def test_an_actor_token_derived_from_a_revoked_one_is_refused() -> None:
+    """The actor token is the caller's own and unrevoked, but its root is revoked."""
+    from ..chains import build_chain  # noqa: TID252
+
+    chain = build_chain()
+    root, frontends_own, _ = chain["tokens"]
+    agent, frontend = chain["clients"]["agent"], chain["clients"]["frontend"]
+    settings = chain["settings"]
+
+    def fresh_subject() -> str:
+        body = agent.form(settings, grant_type="client_credentials")
+        body["resource"] = RESOURCE
+        return chain["http"].post("/token", data=body).json()["access_token"]
+
+    def attempt():
+        proof = agent.delegation_assertion(settings, to="frontend", subject="agent", scope="read")
+        return _exchange_over_http(
+            chain,
+            frontend,
+            fresh_subject(),
+            proof,
+            SECOND_RESOURCE,
+            actor_token=frontends_own,
+            actor_token_type=ACCESS_TOKEN_TYPE,
+        )
+
+    assert attempt().status_code == 200, "accepted while its ancestry is live"
+
+    chain["http"].post("/revoke", data={**agent.form(settings), "token": root})
+
+    refused = attempt()
+    assert refused.status_code == 400
+    assert "access_token" not in refused.json()

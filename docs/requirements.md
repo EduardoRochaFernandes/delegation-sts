@@ -49,12 +49,11 @@ must define, not how.
   authorization code flow for **user** consent; this is machine-to-machine with
   no user present. See [prior-art.md](prior-art.md).
 - It does not satisfy R13 at all, and only partly satisfies R3, R9 and R14.
-- **R9 is the one to raise first in a conversation about weaknesses**: tokens here
-  are bearer tokens. Sender-constraining them (DPoP, RFC 9449, or mTLS, RFC 8705)
+- **R9 is the most significant weakness**: tokens here are bearer tokens. Sender-constraining them (DPoP, RFC 9449, or mTLS, RFC 8705)
   is the obvious next piece of work and is not started.
 
-## How to use this file
+## Requirement first, mechanism second
 
-When describing the project, cite **R12** and the gap analysis, not the mechanism.
-The mechanism is one way to meet a requirement the RFCs leave open; the
-requirement is what makes it worth building.
+The justification for this project is **R12** and the gap analysis, not the
+mechanism. The signed assertion is one way to meet a requirement the RFCs leave
+open; the requirement is what makes it worth building.
