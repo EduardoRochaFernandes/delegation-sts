@@ -60,6 +60,11 @@ the flow that matters.
 - Mutating it to `return True`, removing the cycle check, and removing the
   depth check each fail tests. Each rule is tested in isolation, after an earlier
   version where the cycle and depth tests masked one another.
+- `serves_audiences` decides who may **act on** a token addressed to a resource.
+  It does not decide who may **obtain** one: any registered client can still
+  request a root token for any configured resource (the "no per-client audience
+  entitlement" gap in the threat model). So `aud` bounds onward delegation, not
+  first issuance.
 - Rule 1 means a client may exchange its **own** root token, and then it is also
   the party that has to sign for the hop: `sub` and `act` name the same client.
   Nothing is gained that the client could not have requested directly, so it is

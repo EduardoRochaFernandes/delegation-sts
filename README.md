@@ -29,7 +29,7 @@ is listed [below](#what-it-does-not-do) and in the
 
 ## See it work
 
-Requires Python 3.12 or 3.13.
+Requires Python 3.12 or newer; tested on 3.12 and 3.13.
 
 ```powershell
 git clone https://github.com/EduardoRochaFernandes/delegation-sts
@@ -149,7 +149,9 @@ Everything else in a bundle is the server's own record: that the tokens existed
 at all and their identifiers, each token's audience and timestamps, whether it
 was revoked, the first token's scope, and each later token's exact scope inside
 what was delegated. Someone able to write a bundle can change those, or type one
-by hand around a single genuine assertion, and it still verifies. The verifier
+by hand around a single genuine assertion from the client that started the
+chain, and it still verifies. (A bundle with no delegation in it has nothing
+signed and is not passed.) The verifier
 prints this with every PASS, and a test pins the boundary so the documents
 cannot drift from the code.
 
@@ -244,7 +246,8 @@ found, including the defects that were embarrassing, is in
 The demo does these steps for you. To do them yourself, with two terminals:
 
 ```powershell
-# 1. Three throwaway client key pairs, and a registry of the public halves.
+# 1. Three throwaway client key pairs. Writes demo-data\clients.json (the public
+#    halves, for the server) and demo-data\demo-private-keys.json (for step 3).
 .\.venv\Scripts\python.exe -m demo.live prepare --registry-dir demo-data --keys-dir demo-data
 
 # 2. The server. It refuses to issue anything until it knows its clients and its resources.

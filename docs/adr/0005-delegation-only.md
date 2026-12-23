@@ -36,11 +36,12 @@ property is optional, and an optional audit trail is not an audit trail.
 - This is a **narrower** server than RFC 8693 describes. A deployment that
   genuinely needs impersonation — some legacy service-account patterns do —
   cannot use it. That is a deliberate reduction in function, not an oversight.
-- `act` as built here is **informational**, exactly as RFC 8693 §4.1 leaves it.
-  It records who acted; nothing in the token proves each hop authorised the next.
-  **Until Phase 4 adds signed hop assertions and a hash-linked chain, this server
-  is as unverifiable as the standard it implements.** Do not describe the chain
-  as "verifiable" before then.
+- The `act` claim **by itself** is informational, exactly as RFC 8693 §4.1
+  leaves it: it records who acted, and nothing in the token proves each hop
+  authorised the next. When this ADR was written that was the whole story. The
+  proof was added afterwards, as signed hop assertions and a hash-linked chain
+  ([ADR 0007](0007-hop-proofs.md)); with `require_delegation_assertions` turned
+  off, this limitation applies again in full.
 
 ## Consequences
 

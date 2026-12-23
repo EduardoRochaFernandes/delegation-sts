@@ -26,7 +26,7 @@ Serving a non-empty value such as `["code"]` would be worse than either option â
 
 This is a judgement call, not a conformance claim. A strict reading of RFC 8414 could hold that an empty `response_types_supported` is itself non-conformant, since the member exists to enumerate supported values and there are none. **Do not describe this server as "RFC 8414 conformant" without qualification.** Describe it as implementing RFC 8414 metadata for an authorization server with no front channel, and point at this ADR.
 
-Worth checking during Phase 0 reading: whether any published profile (for example an OAuth 2.0 security BCP or a workload-identity profile) addresses metadata for authorization servers without an authorization endpoint. If one does, follow it and supersede this ADR.
+Not checked, and still worth checking: whether any published profile (for example an OAuth 2.0 security BCP or a workload-identity profile) addresses metadata for authorization servers without an authorization endpoint. If one does, follow it and supersede this ADR.
 
 ## Consequences
 

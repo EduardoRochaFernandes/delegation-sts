@@ -56,6 +56,7 @@ before the next increment starts.
 | Phase 4 — signed hop assertions, offline verifier | 2026-12-20/21 | 1 critical (the verifier trusted keys from the bundle it was checking), 2 high, several smaller; all fixed. [Review 0005](reviews/0005-phase-4.md) |
 | Phase 5 — evidence export, comparison, hardening | 2026-12-23 | Found by the work itself: the project could not be installed from a clean clone, four verifier defects surfaced by property-based tests, and a public claim about a Keycloak issue that the issue did not support. [Review 0006](reviews/0006-phase-5.md) |
 | A cold read of the published repository | 2026-12-23 | The central claim held; revocation did not reach the exchange endpoint, any client could erase others' evidence, the verifier failed genuine evidence and crashed on some input, the audit log was never written, and the hands-on commands did not work. All fixed. [Review 0006, addendum](reviews/0006-phase-5.md) |
+| A second cold read, after those fixes | 2026-12-23 | The server-side claim held again. The verifier passed a bundle with no signature in it and a chain over a subject who never signed; a 503 still spent the delegator's assertion; an RFC was claimed and half implemented. All fixed. [Review 0006, second addendum](reviews/0006-phase-5.md) |
 
 **Every review ended with defects that had to be fixed before the next phase.**
 That is the process working, not failing. In each case the fix was re-verified
@@ -94,7 +95,7 @@ rule, build the fixture so that *only* that rule can make it pass.
 ### What the harness can and cannot tell you
 
 `tools/mutate.py` reports four outcomes per protection. At the end of Phase 5:
-71 mutations, 63 killed, 8 equivalent, none surviving.
+78 mutations, 70 killed, 8 equivalent, none surviving.
 
 - **killed** — a test fails when the check is removed, and the harness names it.
   The protection is tested.
@@ -153,8 +154,8 @@ from it.
 ## A note on what the tests do not prove
 
 Almost every test drives the application in-process through `TestClient`. That
-does not prove the module-level `app = create_app()` boots under a real ASGI
-server from environment variables alone. One test does:
+does not prove that `sts.app:app`, the application `uvicorn` is pointed at, boots
+under a real ASGI server from environment variables alone. One test does:
 `tests/interop/test_live_demo.py` starts `uvicorn` as a separate process,
 configured only through the environment, and runs the whole chain over a socket.
 CI also builds the container image and runs the same demo with

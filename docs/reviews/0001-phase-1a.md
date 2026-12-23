@@ -1,6 +1,7 @@
 # Review 0001 — Phase 1a (keystore, JWKS, RFC 8414 metadata)
 
-**Date:** 2026-12-19/20 · increment's stated claim, not the author's conclusions.
+**Date:** 2026-12-19/20 · **Method:** an adversarial review pass working from the
+code and the increment's stated claim, not from the author's conclusions.
 **Verdict:** *not sound enough to build Phase 1b on* until the
 lazy-expiry, grace-validation and metadata-honesty defects were fixed.
 

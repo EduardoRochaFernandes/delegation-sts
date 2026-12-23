@@ -4,8 +4,9 @@ Everything a client or an auditor has to produce or read, without opening the
 source. The standard parts are cited; the parts marked **(own)** are this
 project's and are not a standard.
 
-All requests are `application/x-www-form-urlencoded` POSTs. A parameter may
-appear once (RFC 6749 §3.2). Every POST endpoint authenticates its caller the
+All requests are `application/x-www-form-urlencoded` POSTs of at most 64 KiB;
+anything else is refused before it is parsed. A parameter may appear once
+(RFC 6749 §3.2). Every POST endpoint authenticates its caller the
 same way.
 
 ## 1. Authenticating: the client assertion
@@ -21,7 +22,7 @@ client_assertion      = <JWT signed with the client's registered key>
 |---|---|
 | `alg` | `ES256` or `RS256` |
 | `kid` | Required. Selects exactly one of the client's registered keys |
-| `typ` | `JWT`, or absent |
+| `typ` | `client-authentication+jwt` (what RFC 10070 recommends), `JWT`, or absent |
 
 | Claim | |
 |---|---|
@@ -64,6 +65,7 @@ signs a short statement and hands it over with the token.
 | `sub` | The subject of the token being delegated (unchanged down the chain) |
 | `aud` | The server's issuer identifier, alone |
 | `iat`, `exp` | Both required. At most 300 seconds apart |
+| `nbf` | Optional. If present, the assertion is not accepted before it |
 | `jti` | Required, single use: one assertion authorises one exchange |
 | `dlg.to` | The client id being delegated to |
 | `dlg.scope` | Space-separated ceiling on what the new token may carry |
@@ -93,7 +95,8 @@ is the caller's own live token, and changes nothing. `requested_token_type`, if
 sent, must be the access-token type.
 
 The new token's scope is the smallest of: the subject token's scope, the
-caller's `allowed_scopes`, and `dlg.scope`.
+caller's `allowed_scopes`, and `dlg.scope`. If nothing is left, the exchange is
+refused: there is no such thing as a delegated token with no scope.
 
 The answer adds `issued_token_type`. The new token carries, in addition to §2:
 
@@ -146,7 +149,7 @@ Returns the bundle for the chain behind that token:
 ```
 
 `hops` is newest first and ends with the root token, which has no `assertion`,
-`chain_hash`, `parent_jti` or `act`. There are **no access tokens** in a bundle.
+`chain_hash`, `parent_jti` or `act`, and whose `subject` is its own `client_id`. There are **no access tokens** in a bundle.
 `client_keys` is a convenience copy and is never used to verify anything.
 
 ## 7. Verifying
@@ -154,6 +157,9 @@ Returns the bundle for the chain behind that token:
 ```
 python -m verifier.verify_chain bundle.json --registry clients.json --issuer https://sts.example.com
 ```
+
+A bundle with only a root record describes a token that was never delegated;
+nothing in it is signed, and the verifier says so instead of passing it.
 
 For each hop, oldest first, the verifier requires that: the assertion is a
 `dlg+jwt`; it is signed, under a key **you** supplied, by the party the chain
@@ -170,8 +176,11 @@ What that proves, and the considerable list of what it does not, is in
 ## Discovery
 
 `GET /.well-known/oauth-authorization-server` (RFC 8414) lists the endpoints and
-algorithms, the scopes registered clients can hold, and three members of this
-project's own: `evidence_endpoint`, `delegation_assertion_required`,
-`delegation_assertion_typ`. `GET /jwks.json` has the server's public keys.
+algorithms and the scopes registered clients can hold. Several members are this
+project's own and not RFC 8414's: `evidence_endpoint` with its two
+`…_auth_…_supported` companions, `subject_token_types_supported`,
+`delegation_assertion_required`, `delegation_assertion_typ` and
+`delegation_assertion_signing_alg_values_supported`. `GET /jwks.json` has the
+server's public keys.
 
 `demo/parties.py` is a complete client in under a hundred lines.

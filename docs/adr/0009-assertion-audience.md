@@ -37,6 +37,13 @@ The same rule applies to a delegation assertion (`dlg+jwt`) and is re-checked by
 the offline verifier, since a hop assertion that also named another deployment
 could have been collected there.
 
+RFC 10070 §4 also says a client assertion SHOULD be explicitly typed
+`client-authentication+jwt`, and that rejecting untyped ones is NOT
+RECOMMENDED. The server accepts that type, `JWT`, and no `typ` at all. (When this
+ADR was first written the recommended type was refused, which a second read of
+the repository pointed out: the audience rule had been adopted and the rest of
+the section not read.)
+
 ## Consequences
 
 - A client written against RFC 7523 or OIDC Core that sends the token endpoint
@@ -52,4 +59,5 @@ OIDC Core has not been revised to match, so the two specifications currently
 disagree, and a client conforming to one fails against a server conforming to
 the other. This server follows the newer and stricter text. RFC 10070 was read
 through the IETF datatracker's rendering of it, in the course of checking a
-citation, not studied end to end; only its audience rule is relied on here.
+citation, not studied end to end; only its audience and `typ` rules for client
+authentication are relied on here.

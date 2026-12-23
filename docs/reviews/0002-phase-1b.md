@@ -67,7 +67,7 @@ it is the better outcome.
 |---|---|
 | Finding 6: "every failure looks identical on the wire" was overclaimed | True as written, and the claim has been narrowed rather than the code changed. Malformed input returns `invalid_request`; everything touching **client identity** returns an identical `invalid_client`. An attacker learns "that was not a JWT", which reveals nothing about which clients exist. The test is renamed `test_every_client_identity_failure_looks_identical_on_the_wire` to say exactly what it checks |
 | Per-client **rate** limiting | The quota bounds cache occupancy, which was the lockout vector. Rate limiting is a separate concern and is listed as an unfixed gap in the threat model |
-| The effective lifetime bound is 360s, not the 300s the constant names | Now documented on the constant: measured from `iat` with no skew allowance, and from `now` with it. Rejecting long assertions is permitted by RFC 7523 §3 item 6 ("MAY reject") and the limit is stated in the README |
+| The effective lifetime bound is 360s, not the 300s the constant names | Now documented on the constant: measured from `iat` with no skew allowance, and from `now` with it. Rejecting long assertions is permitted by RFC 7523 §3 (item 4, on `exp`; this review first cited item 6, which is about `iat`) and the limit is stated in [protocol.md](../protocol.md) |
 | In-memory, single-process replay cache | Consistent with the signing keys; a restart permits one replay per outstanding assertion. Recorded in the threat model and part of why multi-worker operation is refused |
 
 ## Test gaps closed

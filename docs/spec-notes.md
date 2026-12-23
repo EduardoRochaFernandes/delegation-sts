@@ -105,7 +105,9 @@ implementer, both of which this project had to decide:
   this for client authentication:** the issuer identifier MUST be the sole
   value, and the token endpoint URL MUST NOT be used. This server follows RFC
   10070 — see [ADR 0009](adr/0009-assertion-audience.md), which supersedes an
-  earlier decision that accepted both and misquoted OIDC Core.
+  earlier decision that accepted both and misquoted OIDC Core. RFC 10070 §4 also
+  recommends the header `typ: client-authentication+jwt` and advises against
+  rejecting untyped assertions; the server accepts both.
 
 §3 item 4 notes that a server may reject an assertion whose `exp` is
 unreasonably far in the future (item 6 says the same of an `iat` far in the
@@ -198,8 +200,9 @@ introducing `requested_actor` at the authorization endpoint and `actor_token` at
 the token endpoint. It does not define signed hop assertions or chain hashing.
 
 This project is back-channel and machine-to-machine with no user present, so it
-is **not aligned with that draft** and must not claim to be. Draft-01 also states
-it expires 9 November 2025.
+is **not aligned with that draft** and must not claim to be. The version read
+is -01, which stated it expired on 9 November 2025; a -02 has since been posted
+and has not been read.
 
 ---
 

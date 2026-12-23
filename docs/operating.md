@@ -50,7 +50,7 @@ INFO sts.audit request_refused error=invalid_request reason=delegation_missing c
 `client` is the authenticated caller when there is one; otherwise it is the
 identity the request claimed, which proves nothing, and `authenticated=no` says
 so. `STS_LOG_LEVEL` sets the level. If you embed the app instead of running
-`sts.app:app`, call `sts.app.configure_logging()` or attach your own handler to
+`sts.app:app` (which is built on first use, not on import), call `sts.app.configure_logging()` or attach your own handler to
 the `sts` logger; without either, these lines go nowhere.
 
 This is ordinary logging: not signed, not hash-linked, not shipped anywhere.
@@ -89,7 +89,7 @@ shared `.env` are ignored rather than fatal.
 | `clock_skew_seconds` | 60 | |
 | `key_retirement_grace_seconds` | 3600 | Must be ≥ `access_token_ttl + clock_skew`, or rotation strands unexpired tokens |
 | `key_staging_seconds` | 600 | How long a new key is published before it signs. Must be ≥ `jwks_cache_max_age_seconds`, or a cached verifier will not know a new `kid` |
-| `key_rotation_interval_seconds` | 0 | 0 means the key is never rotated while the process runs (a restart replaces it anyway). When set, a successor is published this long after the active key started signing and takes over `key_staging_seconds` later. Rotation is driven by incoming requests, not a timer |
+| `key_rotation_interval_seconds` | 0 | 0 means the key is never rotated while the process runs (a restart replaces it anyway). When set, a successor is published this long after the active key started signing and takes over `key_staging_seconds` later. Must be longer than `key_staging_seconds`, and at least half of `access_token_ttl + clock_skew`, so a key cannot leave the four-key JWKS while tokens it signed are still valid. Rotation is driven by incoming requests, not a timer |
 | `jwks_cache_max_age_seconds` | 300 | `Cache-Control` on `/jwks.json` |
 | `metadata_cache_max_age_seconds` | 3600 | `Cache-Control` on the metadata document |
 | `service_documentation` | the repository URL | Advertised in the metadata |
@@ -110,8 +110,8 @@ private key material. See [clients.example.json](../clients.example.json).
 
 | Field | Meaning |
 |---|---|
-| `jwks` | The client's public keys, as JWKs, each with a `kid`. EC P-256 or RSA of at least 2048 bits. Required |
-| `name`, `kind` | A label, and one of `agent`, `service`, `human_proxy`. Informational |
+| `jwks` | The client's public keys, as JWKs, each with a `kid`. EC P-256 or RSA of at least 2048 bits, `use` absent or `sig`; anything else is refused. A key may belong to one client only. Required |
+| `name`, `kind` | A label, and one of `agent`, `service`, `human-proxy`. Informational |
 | `allowed_scopes` | Ceiling on what this client may ever hold |
 | `max_delegation_depth` | The deepest position in a chain at which this client may **receive** authority: 1 lets it take a first hop, 0 means it can never be delegated to. It does not limit what the client may delegate onward — the client that starts a chain needs only 0 |
 | `serves_audiences` | Resources this client **is**, so it may act on tokens addressed to them |
@@ -184,7 +184,8 @@ it exits 0 when both happened as they should. The server stays up on
 | `/token` returns `invalid_target` | `STS_RESOURCE_AUDIENCES` unset, or more than one configured and no `resource` sent |
 | Exchange returns `invalid_request` with no detail | By design: unknown token, not-permitted caller, bad hop proof and inactive actor are deliberately indistinguishable. The real cause is in the audit log as a `reason_code` |
 | `503 temporarily_unavailable` | A quota or a store is full: the client's own replay or token quota, or the assertion store holding nothing but live evidence. Retry after the interval given |
-| A hop proof is refused as replayed | An assertion authorises one exchange. A request refused for another reason does not spend it, but an accepted one does |
+| A hop proof is refused as replayed | An assertion authorises one exchange. A request that is refused, or accepted and then answered 503 because a store or quota was full, does not spend it; an exchange that issued a token does |
+| `400 invalid_request` before anything else is looked at | The body is not `application/x-www-form-urlencoded`, or is larger than 64 KiB, or repeats a parameter |
 | `invalid_client` from a client that worked against another server | Its assertion's `aud` is the token endpoint URL. It must be the issuer identifier, alone — [ADR 0009](adr/0009-assertion-audience.md) |
 | Tokens stop verifying after a restart | Keys are regenerated. Expected |
 | A revoked token still passes signature checks | Expected, and inherent to self-contained tokens. Anything needing prompt revocation must introspect |
