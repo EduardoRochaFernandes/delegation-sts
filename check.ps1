@@ -23,7 +23,7 @@ Write-Host "`n=== negative tests (must reject) ===" -ForegroundColor Cyan
 & $py -m pytest tests/negative -q
 if ($LASTEXITCODE -ne 0) { $failed += "negative" }
 
-Write-Host "`n=== interop + differential ===" -ForegroundColor Cyan
+Write-Host "`n=== interop + differential (differential needs a Keycloak; skipped without) ===" -ForegroundColor Cyan
 & $py -m pytest tests/interop tests/differential -q
 if ($LASTEXITCODE -ne 0) { $failed += "interop" }
 

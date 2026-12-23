@@ -1,0 +1,72 @@
+# The whole demo on a machine that has nothing but Docker:
+#
+#     docker compose up --build
+#
+# Watch the `demo` container: it prints the walkthrough, ends with a PASS for
+# the genuine evidence and a FAIL for the tampered copy, and exits 0. The server
+# keeps running until you stop it (Ctrl-C, then `docker compose down -v`).
+#
+# Three containers, in order:
+#
+#   keys   generates three throwaway client keypairs. The public halves go into
+#          a registry file on one volume; the private halves go on another.
+#   sts    the server, started from that registry. It mounts only the registry,
+#          read-only, so it never holds a client's private key.
+#   demo   plays the three clients against the server over HTTP, asks it for the
+#          evidence bundle, then verifies that bundle offline and again after
+#          tampering with it. Its exit status is the result.
+#
+# The server is published on http://127.0.0.1:8000 while it runs.
+
+services:
+  keys:
+    image: delegation-sts:local
+    build: .
+    command:
+      ["python", "-m", "demo.live", "prepare", "--registry-dir", "/registry", "--keys-dir", "/keys"]
+    volumes:
+      - registry:/registry
+      - demo-keys:/keys
+
+  sts:
+    image: delegation-sts:local
+    build: .
+    depends_on:
+      keys:
+        condition: service_completed_successfully
+    environment:
+      # http is accepted for loopback addresses only, so the demo container
+      # shares this one's network namespace and reaches it as 127.0.0.1.
+      STS_ISSUER: "http://127.0.0.1:8000"
+      STS_CLIENT_REGISTRY_PATH: "/registry/clients.json"
+      STS_RESOURCE_AUDIENCES: '["https://api.local/inventory","https://api.local/orders","https://api.local/billing"]'
+    volumes:
+      - registry:/registry:ro
+    ports:
+      - "127.0.0.1:8000:8000"
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+
+  demo:
+    image: delegation-sts:local
+    build: .
+    depends_on:
+      - sts
+    network_mode: "service:sts"
+    command:
+      [
+        "python", "-m", "demo.live", "run",
+        "--server", "http://127.0.0.1:8000",
+        "--registry-dir", "/registry",
+        "--keys-dir", "/keys",
+        "--out", "/tmp/evidence",
+      ]
+    volumes:
+      - registry:/registry:ro
+      - demo-keys:/keys:ro
+
+volumes:
+  registry:
+  demo-keys:

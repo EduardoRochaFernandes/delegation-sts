@@ -25,9 +25,19 @@ ASSERTION_TYPE = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"  # noq
 class Party:
     """A client with its own keypair, able to authenticate and to delegate."""
 
-    def __init__(self, client_id: str) -> None:
+    def __init__(self, client_id: str, key: ECKey | None = None) -> None:
         self.client_id = client_id
-        self.key = ECKey.generate_key("P-256", auto_kid=True)
+        self.key = key or ECKey.generate_key("P-256", auto_kid=True)
+
+    def private_jwk(self) -> dict:
+        """The keypair, for a party that has to be restored in another process.
+
+        Only the demos use this, and only for throwaway keys they generated."""
+        return self.key.as_dict(private=True)
+
+    @classmethod
+    def restore(cls, client_id: str, private_jwk: dict) -> Party:
+        return cls(client_id, ECKey.import_key(private_jwk))
 
     @property
     def kid(self) -> str:
