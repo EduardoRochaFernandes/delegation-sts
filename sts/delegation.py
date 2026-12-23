@@ -51,6 +51,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -139,47 +140,55 @@ class AssertionStore:
     """Verified assertions, keyed by the chain hash they produced.
 
     The offline verifier reads this; the STS only appends to it.
+
+    Retention follows the token store: an assertion is kept at least until the
+    token it authorised has expired, and is only discarded after that when the
+    store is full. Evidence is therefore never dropped early to make room, and
+    a long-running server does not fill up and refuse every exchange.
     """
 
     def __init__(self, max_entries: int = 50_000) -> None:
         if max_entries < 1:
             raise ValueError("max_entries must be at least 1")
         self._max = max_entries
+        self._lock = threading.Lock()
         self._by_chain_hash: dict[str, DelegationAssertion] = {}
+        self._retain_until: dict[str, datetime] = {}
 
     def __len__(self) -> int:
-        return len(self._by_chain_hash)
+        with self._lock:
+            return len(self._by_chain_hash)
 
-    def record(self, chain_hash: str, assertion: DelegationAssertion) -> None:
-        if len(self._by_chain_hash) >= self._max:
-            raise ReplayCacheFull("assertion store is full")
-        existing = self._by_chain_hash.get(chain_hash)
-        if existing is not None and existing.raw != assertion.raw:
-            # Two different assertions producing one chain hash would be a
-            # SHA-256 collision; refuse rather than silently overwrite evidence.
-            raise ReplayCacheFull(f"chain hash collision for {chain_hash!r}")
-        self._by_chain_hash[chain_hash] = assertion
+    def record(
+        self,
+        chain_hash: str,
+        assertion: DelegationAssertion,
+        *,
+        retain_until: datetime | None = None,
+        now: datetime | None = None,
+    ) -> None:
+        """Keep an assertion. ``retain_until`` is when its token expires; without
+        one the assertion is never discarded."""
+        with self._lock:
+            existing = self._by_chain_hash.get(chain_hash)
+            if existing is not None and existing.raw != assertion.raw:
+                # Two different assertions producing one chain hash would be a
+                # SHA-256 collision; refuse rather than silently overwrite evidence.
+                raise ReplayCacheFull(f"chain hash collision for {chain_hash!r}")
+            if existing is None and len(self._by_chain_hash) >= self._max:
+                moment = now or datetime.now(UTC)
+                for stale in [h for h, until in self._retain_until.items() if until <= moment]:
+                    del self._by_chain_hash[stale]
+                    del self._retain_until[stale]
+                if len(self._by_chain_hash) >= self._max:
+                    raise ReplayCacheFull("assertion store is full")
+            self._by_chain_hash[chain_hash] = assertion
+            if retain_until is not None:
+                self._retain_until[chain_hash] = retain_until
 
     def get(self, chain_hash: str) -> DelegationAssertion | None:
-        return self._by_chain_hash.get(chain_hash)
-
-    def export(self) -> dict[str, Any]:
-        """Everything the offline verifier needs, as plain JSON."""
-        return {
-            "assertions": {
-                chain_hash: {
-                    "jti": a.jti,
-                    "delegator": a.delegator,
-                    "delegatee": a.delegatee,
-                    "subject": a.subject,
-                    "scope": sorted(a.scope),
-                    "max_depth": a.max_depth,
-                    "parent_hash": a.parent_hash,
-                    "raw": a.raw,
-                }
-                for chain_hash, a in self._by_chain_hash.items()
-            }
-        }
+        with self._lock:
+            return self._by_chain_hash.get(chain_hash)
 
 
 def _unverified_header_and_claims(assertion: str) -> tuple[dict[str, Any], dict[str, Any]]:

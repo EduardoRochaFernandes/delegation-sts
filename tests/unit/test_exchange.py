@@ -293,3 +293,74 @@ def test_the_audience_parameter_is_accepted_as_well_as_resource(
 
     assert response.status_code == 200
     assert _claims_of(response.json()["access_token"])["aud"] == SECOND_RESOURCE
+
+
+# --- the assertion store keeps evidence, and does not fill up for ever ----------
+
+
+def _stored(raw: str):
+    from datetime import UTC, datetime, timedelta
+
+    from sts.delegation import DelegationAssertion
+
+    issued = datetime.now(UTC)
+    return DelegationAssertion(
+        issued_at=issued,
+        expires_at=issued + timedelta(seconds=240),
+        jti=raw,
+        delegator="agent",
+        delegatee="frontend",
+        subject="agent",
+        scope=frozenset({"read"}),
+        max_depth=5,
+        parent_hash=None,
+        raw=raw,
+    )
+
+
+def test_a_full_assertion_store_discards_only_what_has_expired() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from sts.delegation import AssertionStore
+
+    now = datetime.now(UTC)
+    store = AssertionStore(max_entries=2)
+    store.record("expired", _stored("a"), retain_until=now - timedelta(seconds=1), now=now)
+    store.record("live", _stored("b"), retain_until=now + timedelta(minutes=5), now=now)
+
+    store.record("new", _stored("c"), retain_until=now + timedelta(minutes=5), now=now)
+
+    assert store.get("expired") is None
+    assert store.get("live") is not None
+    assert store.get("new") is not None
+
+
+def test_a_store_full_of_live_evidence_refuses_rather_than_forgets() -> None:
+    """Dropping live evidence to make room would be the wrong way to fail."""
+    from datetime import UTC, datetime, timedelta
+
+    from sts.delegation import AssertionStore
+    from sts.replay import ReplayCacheFull
+
+    now = datetime.now(UTC)
+    store = AssertionStore(max_entries=1)
+    store.record("live", _stored("a"), retain_until=now + timedelta(minutes=5), now=now)
+
+    with pytest.raises(ReplayCacheFull):
+        store.record("another", _stored("b"), retain_until=now + timedelta(minutes=5), now=now)
+    assert store.get("live") is not None
+
+
+def test_expired_evidence_is_kept_while_there_is_room() -> None:
+    """An audit usually happens after the tokens have expired."""
+    from datetime import UTC, datetime, timedelta
+
+    from sts.delegation import AssertionStore
+
+    now = datetime.now(UTC)
+    store = AssertionStore(max_entries=10)
+    store.record("expired", _stored("a"), retain_until=now - timedelta(hours=1), now=now)
+    store.record("later", _stored("b"), retain_until=now + timedelta(minutes=5), now=now)
+
+    assert store.get("expired") is not None
+    assert len(store) == 2

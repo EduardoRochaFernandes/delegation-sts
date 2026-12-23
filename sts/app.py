@@ -284,7 +284,14 @@ def create_app(
         if request.assertion is not None and request.chain_hash is not None:
             # Appended only once the hop has verified, so the store holds
             # evidence rather than attempts.
-            assertion_store.record(request.chain_hash, request.assertion)
+            assertion_store.record(
+                request.chain_hash,
+                request.assertion,
+                # The exchanged token never outlives its subject, so this is
+                # the latest moment any token built on this hop can be live.
+                retain_until=request.subject.expires_at,
+                now=now,
+            )
         access_token, record = issue_exchanged_token(
             settings=settings,
             keystore=keystore,
