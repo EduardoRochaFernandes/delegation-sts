@@ -38,7 +38,7 @@ def _claims(token: str) -> dict:
 
 @pytest.fixture
 def world(proving_settings):
-    """A three-hop chain on a server with an auditor and an unrelated client."""
+    """A three-party chain on a server with an auditor and an unrelated client."""
     agent = RegisteredClient(client_id="agent")
     frontend = RegisteredClient(client_id="frontend")
     backend = RegisteredClient(client_id="backend")

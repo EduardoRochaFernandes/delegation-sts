@@ -38,7 +38,7 @@ def _claims(token: str) -> dict:
 
 @pytest.fixture
 def chain(proving_settings):
-    """A real three-hop chain plus its evidence bundle."""
+    """A real chain of three parties plus its evidence bundle."""
     agent = RegisteredClient(client_id="agent")
     frontend = RegisteredClient(client_id="frontend")
     backend = RegisteredClient(client_id="backend")
@@ -129,7 +129,9 @@ def chain(proving_settings):
 
 
 def test_a_genuine_chain_verifies_offline(chain) -> None:
-    result = verify_bundle(chain["bundle"], trusted_keys=chain["keys"])
+    result = verify_bundle(
+        chain["bundle"], trusted_keys=chain["keys"], expected_issuer="http://localhost:8000"
+    )
 
     assert result.ok is True, result.failures
     assert len(result.hops) == 3
@@ -161,7 +163,9 @@ def test_altering_a_stored_assertion_is_detected_and_the_link_is_named(chain) ->
     forged_payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).rstrip(b"=").decode()
     victim["assertion"] = f"{header}.{forged_payload}.{signature}"
 
-    result = verify_bundle(bundle, trusted_keys=chain["keys"])
+    result = verify_bundle(
+        bundle, trusted_keys=chain["keys"], expected_issuer="http://localhost:8000"
+    )
 
     assert result.ok is False
     assert any(victim["jti"] in f for f in result.failures), result.failures
@@ -171,7 +175,9 @@ def test_removing_an_assertion_is_reported_as_an_unproven_hop(chain) -> None:
     bundle = copy.deepcopy(chain["bundle"])
     bundle["hops"][0]["assertion"] = None
 
-    result = verify_bundle(bundle, trusted_keys=chain["keys"])
+    result = verify_bundle(
+        bundle, trusted_keys=chain["keys"], expected_issuer="http://localhost:8000"
+    )
 
     assert result.ok is False
     assert any("unproven" in f for f in result.failures), result.failures
@@ -181,7 +187,9 @@ def test_a_rewritten_chain_hash_is_detected(chain) -> None:
     bundle = copy.deepcopy(chain["bundle"])
     bundle["hops"][0]["chain_hash"] = "z" * 43
 
-    result = verify_bundle(bundle, trusted_keys=chain["keys"])
+    result = verify_bundle(
+        bundle, trusted_keys=chain["keys"], expected_issuer="http://localhost:8000"
+    )
 
     assert result.ok is False
     assert any("recomputed" in f or "altered" in f for f in result.failures), result.failures
@@ -195,7 +203,9 @@ def test_swapping_in_another_chains_assertion_is_detected(chain, proving_setting
         proving_settings, to="frontend", subject="agent", scope="read write"
     )
 
-    result = verify_bundle(bundle, trusted_keys=chain["keys"])
+    result = verify_bundle(
+        bundle, trusted_keys=chain["keys"], expected_issuer="http://localhost:8000"
+    )
 
     assert result.ok is False
 
@@ -204,7 +214,9 @@ def test_a_token_claiming_more_scope_than_was_delegated_is_detected(chain) -> No
     bundle = copy.deepcopy(chain["bundle"])
     bundle["hops"][0]["scope"] = ["read", "write"]  # hop 2 was delegated read only
 
-    result = verify_bundle(bundle, trusted_keys=chain["keys"])
+    result = verify_bundle(
+        bundle, trusted_keys=chain["keys"], expected_issuer="http://localhost:8000"
+    )
 
     assert result.ok is False
     assert any("beyond" in f or "wider" in f for f in result.failures), result.failures
@@ -214,7 +226,9 @@ def test_a_hop_naming_the_wrong_delegatee_is_detected(chain) -> None:
     bundle = copy.deepcopy(chain["bundle"])
     bundle["hops"][0]["client_id"] = "someone-else"
 
-    result = verify_bundle(bundle, trusted_keys=chain["keys"])
+    result = verify_bundle(
+        bundle, trusted_keys=chain["keys"], expected_issuer="http://localhost:8000"
+    )
 
     assert result.ok is False
 
@@ -223,14 +237,21 @@ def test_a_root_carrying_a_chain_hash_is_rejected(chain) -> None:
     bundle = copy.deepcopy(chain["bundle"])
     bundle["hops"][-1]["chain_hash"] = "a" * 43
 
-    result = verify_bundle(bundle, trusted_keys=chain["keys"])
+    result = verify_bundle(
+        bundle, trusted_keys=chain["keys"], expected_issuer="http://localhost:8000"
+    )
 
     assert result.ok is False
 
 
 @pytest.mark.parametrize("bad", [{}, {"version": 2}, {"version": 1, "hops": []}, [], "x", None])
 def test_a_malformed_bundle_is_rejected(bad) -> None:
-    assert verify_bundle(bad, trusted_keys={"anyone": {"keys": []}}).ok is False
+    assert (
+        verify_bundle(
+            bad, trusted_keys={"anyone": {"keys": []}}, expected_issuer="http://localhost:8000"
+        ).ok
+        is False
+    )
 
 
 # --- independence from the server --------------------------------------------
@@ -282,7 +303,7 @@ def test_a_bundle_forged_from_scratch_does_not_verify(chain, proving_settings) -
         {
             "iss": "victim-agent",
             "sub": "victim-agent",
-            "aud": proving_settings.token_endpoint,
+            "aud": proving_settings.issuer,
             "jti": str(uuid.uuid4()),
             "iat": int(now.timestamp()),
             "exp": int((now + timedelta(seconds=120)).timestamp()),
@@ -330,7 +351,9 @@ def test_a_bundle_forged_from_scratch_does_not_verify(chain, proving_settings) -
         "client_keys": attacker_keys,
     }
     # With the real deployment's keys, the forgery has no trusted signer.
-    result = verify_bundle(forged, trusted_keys=chain["keys"])
+    result = verify_bundle(
+        forged, trusted_keys=chain["keys"], expected_issuer="http://localhost:8000"
+    )
 
     assert result.ok is False
     assert any("TRUSTED key" in f for f in result.failures), result.failures
@@ -338,7 +361,9 @@ def test_a_bundle_forged_from_scratch_does_not_verify(chain, proving_settings) -
 
 def test_the_bundles_own_keys_are_never_used_to_verify(chain) -> None:
     """The genuine bundle carries keys; verification must ignore them."""
-    result = verify_bundle(chain["bundle"], trusted_keys={})
+    result = verify_bundle(
+        chain["bundle"], trusted_keys={}, expected_issuer="http://localhost:8000"
+    )
 
     assert result.ok is False
     assert any("trust anchor" in f for f in result.failures), result.failures
@@ -348,7 +373,9 @@ def test_a_key_the_bundle_disagrees_with_is_reported(chain) -> None:
     bundle = copy.deepcopy(chain["bundle"])
     bundle["client_keys"]["agent"]["keys"][0]["x"] = "tampered-coordinate"
 
-    result = verify_bundle(bundle, trusted_keys=chain["keys"])
+    result = verify_bundle(
+        bundle, trusted_keys=chain["keys"], expected_issuer="http://localhost:8000"
+    )
 
     assert any("differ from the trusted set" in w for w in result.warnings), result.warnings
 
@@ -374,22 +401,37 @@ def test_a_genuine_chain_still_verifies_long_after_its_assertions_expired(chain)
     """
     future = datetime.now(UTC) + timedelta(days=30)
 
-    result = verify_bundle(chain["bundle"], trusted_keys=chain["keys"], as_of=None)
+    result = verify_bundle(
+        chain["bundle"],
+        trusted_keys=chain["keys"],
+        as_of=None,
+        expected_issuer="http://localhost:8000",
+    )
     assert result.ok is True, result.failures
 
     # And an auditor pinning the time to when the tokens were issued still passes.
     issued = datetime.fromisoformat(chain["bundle"]["hops"][-1]["issued_at"])
-    assert verify_bundle(chain["bundle"], trusted_keys=chain["keys"], as_of=issued).ok
+    assert verify_bundle(
+        chain["bundle"],
+        trusted_keys=chain["keys"],
+        as_of=issued,
+        expected_issuer="http://localhost:8000",
+    ).ok
     assert future > issued
 
 
 def test_an_as_of_time_outside_the_assertions_validity_is_refused(chain) -> None:
     long_after = datetime.now(UTC) + timedelta(days=30)
 
-    result = verify_bundle(chain["bundle"], trusted_keys=chain["keys"], as_of=long_after)
+    result = verify_bundle(
+        chain["bundle"],
+        trusted_keys=chain["keys"],
+        as_of=long_after,
+        expected_issuer="http://localhost:8000",
+    )
 
     assert result.ok is False
-    assert any("not valid at" in f for f in result.failures), result.failures
+    assert any("not live at" in f for f in result.failures), result.failures
 
 
 def test_an_assertion_with_an_impossible_lifetime_is_refused(chain, proving_settings) -> None:
@@ -407,7 +449,7 @@ def test_an_assertion_with_an_impossible_lifetime_is_refused(chain, proving_sett
         {
             "iss": "agent",
             "sub": "agent",
-            "aud": proving_settings.token_endpoint,
+            "aud": proving_settings.issuer,
             "jti": str(uuid.uuid4()),
             "iat": int(now.timestamp()),
             "exp": int((now + timedelta(days=365)).timestamp()),
@@ -449,7 +491,7 @@ def test_an_assertion_with_an_impossible_lifetime_is_refused(chain, proving_sett
     ]
     keys = {"agent": {"keys": [agent.public_jwk]}}
 
-    result = verify_bundle(bundle, trusted_keys=keys)
+    result = verify_bundle(bundle, trusted_keys=keys, expected_issuer="http://localhost:8000")
 
     assert result.ok is False
     assert any("lifetime" in f for f in result.failures), result.failures
@@ -462,7 +504,9 @@ def test_a_broken_parent_link_is_detected(chain) -> None:
     bundle = copy.deepcopy(chain["bundle"])
     bundle["hops"][0]["parent_jti"] = "not-the-previous-token"
 
-    result = verify_bundle(bundle, trusted_keys=chain["keys"])
+    result = verify_bundle(
+        bundle, trusted_keys=chain["keys"], expected_issuer="http://localhost:8000"
+    )
 
     assert result.ok is False
     assert any("parent" in f for f in result.failures), result.failures
@@ -472,7 +516,9 @@ def test_an_act_chain_that_disagrees_with_the_hops_is_detected(chain) -> None:
     bundle = copy.deepcopy(chain["bundle"])
     bundle["hops"][0]["act"] = {"sub": "someone-else"}
 
-    result = verify_bundle(bundle, trusted_keys=chain["keys"])
+    result = verify_bundle(
+        bundle, trusted_keys=chain["keys"], expected_issuer="http://localhost:8000"
+    )
 
     assert result.ok is False
 
@@ -485,7 +531,9 @@ def test_a_garbage_assertion_does_not_crash_the_verifier(assertion, chain) -> No
     bundle = copy.deepcopy(chain["bundle"])
     bundle["hops"][0]["assertion"] = assertion
 
-    result = verify_bundle(bundle, trusted_keys=chain["keys"])
+    result = verify_bundle(
+        bundle, trusted_keys=chain["keys"], expected_issuer="http://localhost:8000"
+    )
 
     assert result.ok is False
 
@@ -494,7 +542,9 @@ def test_a_non_string_scope_in_a_grant_does_not_crash(chain, proving_settings) -
     bundle = copy.deepcopy(chain["bundle"])
     bundle["hops"][0]["scope"] = None
 
-    result = verify_bundle(bundle, trusted_keys=chain["keys"])
+    result = verify_bundle(
+        bundle, trusted_keys=chain["keys"], expected_issuer="http://localhost:8000"
+    )
 
     assert isinstance(result.ok, bool)
 
@@ -505,7 +555,8 @@ def test_a_non_string_scope_in_a_grant_does_not_crash(chain, proving_settings) -
 def _registry_document(chain) -> dict:
     return {
         "clients": {
-            client_id: {"jwks": entry["keys"]} for client_id, entry in chain["keys"].items()
+            client_id: {"jwks": entry["keys"], "allowed_scopes": ["read", "write"]}
+            for client_id, entry in chain["keys"].items()
         }
     }
 
@@ -518,7 +569,7 @@ def test_the_cli_accepts_the_registry_file_as_the_trust_anchor(chain, tmp_path, 
     bundle.write_text(json.dumps(chain["bundle"]), encoding="utf-8")
     registry.write_text(json.dumps(_registry_document(chain)), encoding="utf-8")
 
-    assert main([str(bundle), "--registry", str(registry)]) == 0
+    assert main([str(bundle), "--registry", str(registry), "--issuer", chain["issuer"]]) == 0
     assert "PASS" in capsys.readouterr().out
 
 
@@ -532,7 +583,7 @@ def test_the_cli_fails_a_tampered_bundle_with_exit_status_one(chain, tmp_path, c
     bundle.write_text(json.dumps(tampered), encoding="utf-8")
     registry.write_text(json.dumps(_registry_document(chain)), encoding="utf-8")
 
-    assert main([str(bundle), "--registry", str(registry)]) == 1
+    assert main([str(bundle), "--registry", str(registry), "--issuer", chain["issuer"]]) == 1
     assert "FAIL" in capsys.readouterr().out
 
 
@@ -544,7 +595,7 @@ def test_the_cli_refuses_to_run_without_a_trust_anchor(chain, tmp_path, capsys) 
     bundle.write_text(json.dumps(chain["bundle"]), encoding="utf-8")
 
     with pytest.raises(SystemExit) as exit_info:
-        main([str(bundle)])
+        main([str(bundle), "--issuer", chain["issuer"]])
     assert exit_info.value.code == 2
     capsys.readouterr()
 
@@ -560,7 +611,7 @@ def test_the_cli_reports_an_unusable_registry_instead_of_crashing(
     bundle.write_text(json.dumps(chain["bundle"]), encoding="utf-8")
     registry.write_text(document, encoding="utf-8")
 
-    assert main([str(bundle), "--registry", str(registry)]) == 2
+    assert main([str(bundle), "--registry", str(registry), "--issuer", chain["issuer"]]) == 2
     assert "cannot read input" in capsys.readouterr().err
 
 
@@ -573,5 +624,5 @@ def test_a_registry_without_the_chains_clients_does_not_verify(chain, tmp_path, 
     bundle.write_text(json.dumps(chain["bundle"]), encoding="utf-8")
     registry.write_text(json.dumps({"clients": {}}), encoding="utf-8")
 
-    assert main([str(bundle), "--registry", str(registry)]) == 1
+    assert main([str(bundle), "--registry", str(registry), "--issuer", chain["issuer"]]) == 1
     capsys.readouterr()

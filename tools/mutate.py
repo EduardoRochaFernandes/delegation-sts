@@ -39,9 +39,9 @@ ROOT = Path(__file__).resolve().parent.parent
 #: unfinished run proves nothing.
 RUN_TIMEOUT_SECONDS = 180
 
-#: The interpreter used to run the tests. A local checkout has a .venv; a CI
-#: runner does not, so STS_MUTATE_PYTHON overrides it.
-PYTHON = Path(os.environ.get("STS_MUTATE_PYTHON") or ROOT / ".venv" / "Scripts" / "python.exe")
+#: The interpreter used to run the tests: the one running this script, unless
+#: STS_MUTATE_PYTHON names another.
+PYTHON = Path(os.environ.get("STS_MUTATE_PYTHON") or sys.executable)
 #: Absolute path so the harness never resolves `git` from a mutable PATH.
 GIT = shutil.which("git") or "git"
 
@@ -66,7 +66,76 @@ APP = "sts/app.py"
 
 MUTATIONS: dict[str, list[Mutation]] = {
     "verifier": [
-        Mutation("trust-anchor-required", VERIFIER, "    if not trusted_keys:", "    if False:"),
+        Mutation(
+            "trust-anchor-required",
+            VERIFIER,
+            "    if not isinstance(trusted_keys, dict) or not trusted_keys:",
+            "    if False:",
+        ),
+        Mutation(
+            "expected-issuer-required",
+            VERIFIER,
+            "    if not isinstance(expected_issuer, str) or not expected_issuer:",
+            "    if False:",
+            equivalent="paired with issuer-check: a missing expected issuer never equals the "
+            "bundle's issuer string, so that check refuses it. Kept for the clearer message.",
+        ),
+        Mutation(
+            "records-have-identifiers",
+            VERIFIER,
+            "            if not _is_identifier(hop.get(name)):",
+            "            if False:",
+        ),
+        Mutation(
+            "record-identifiers-are-unique",
+            VERIFIER,
+            "    if len(set(identifiers)) != len(identifiers):",
+            "    if False:",
+        ),
+        Mutation(
+            "registry-scope-limit",
+            VERIFIER,
+            "        if beyond:",
+            "        if False:",
+        ),
+        Mutation(
+            "grant-names-a-delegatee",
+            VERIFIER,
+            '            if not _is_identifier(grant.get("to")):',
+            "            if False:",
+            equivalent="paired with records-have-identifiers and delegatee-check: the record's "
+            "client_id must be a real identifier and must equal dlg.to.",
+        ),
+        Mutation(
+            "clock-tolerance-applied",
+            VERIFIER,
+            "            if not (iat - skew <= issued.timestamp() <= exp + skew):",
+            "            if not (iat <= issued.timestamp() <= exp):",
+        ),
+        Mutation(
+            "as-of-nothing-dated-later",
+            VERIFIER,
+            "            if as_of is not None and iat - skew > as_of.timestamp():",
+            "            if False:",
+        ),
+        Mutation(
+            "as-of-newest-token-live",
+            VERIFIER,
+            "        if not (begins.timestamp() - skew <= moment <= ends.timestamp() + skew):",
+            "        if False:",
+        ),
+        Mutation(
+            "times-are-finite",
+            VERIFIER,
+            "            if not _is_time(iat) or not _is_time(exp):",
+            "            if False:",
+        ),
+        Mutation(
+            "inactive-signer-not-trusted",
+            VERIFIER,
+            '        if entry.get("active", True) is not True and not include_inactive:',
+            "        if False:",
+        ),
         Mutation(
             "bundle-names-its-newest-record",
             VERIFIER,
@@ -101,20 +170,22 @@ MUTATIONS: dict[str, list[Mutation]] = {
         Mutation(
             "bundle-keys-not-trusted",
             VERIFIER,
-            "        _verify(bundle, trusted_keys, expected_issuer, as_of, result)",
-            '        _verify(bundle, bundle.get("client_keys") or trusted_keys,'
-            " expected_issuer, as_of, result)",
+            "            bundle,\n            trusted_keys,\n            expected_issuer,",
+            "            bundle,\n"
+            '            (bundle.get("client_keys") if isinstance(bundle, dict) else None)'
+            " or trusted_keys,\n"
+            "            expected_issuer,",
         ),
         Mutation(
             "issuer-check",
             VERIFIER,
-            "    if expected_issuer is not None and issuer != expected_issuer:",
+            "    if issuer != expected_issuer:",
             "    if False:",
         ),
         Mutation(
             "aud-check",
             VERIFIER,
-            "            if not aud_values & accepted:",
+            "            if audience != issuer and audience != [issuer]:",
             "            if False:",
         ),
         Mutation(
@@ -174,7 +245,7 @@ MUTATIONS: dict[str, list[Mutation]] = {
         Mutation(
             "valid-at-issuance",
             VERIFIER,
-            "            if not (iat <= stamp <= exp):",
+            "            if not (iat - skew <= issued.timestamp() <= exp + skew):",
             "            if False:",
         ),
         Mutation(
@@ -289,7 +360,18 @@ MUTATIONS: dict[str, list[Mutation]] = {
             "    if False:",
             equivalent=("paired with dlg-expected-delegator; see that entry."),
         ),
-        Mutation("dlg-audience", DELEGATION, "    if not aud_values & accepted:", "    if False:"),
+        Mutation(
+            "dlg-audience",
+            DELEGATION,
+            '    if not names_only_this_issuer(verified.get("aud"), settings.issuer):',
+            "    if False:",
+        ),
+        Mutation(
+            "audience-is-the-issuer-alone",
+            "sts/clientauth.py",
+            "    return isinstance(audience, list) and audience == [issuer]",
+            "    return isinstance(audience, list) and issuer in audience",
+        ),
         Mutation(
             "dlg-subject",
             DELEGATION,
@@ -396,6 +478,27 @@ MUTATIONS: dict[str, list[Mutation]] = {
     ],
     "evidence": [
         Mutation(
+            "own-quota-purges-own-records-only",
+            "sts/tokens.py",
+            "                    if r.client_id == client_id and r.expires_at <= now",
+            "                    if r.expires_at <= now",
+        ),
+        Mutation(
+            "room-reserved-before-assertion-spent",
+            EXCHANGE,
+            "            assertion_store.reserve(now)",
+            "            pass",
+        ),
+        Mutation(
+            "entitlement-before-actor-token",
+            EXCHANGE,
+            "    if actor_token is not None:\n        # Supported only when it names",
+            "    if actor_token is not None and False:\n        # Supported only when it names",
+            equivalent="not a removal of a check: the protection is the ORDER of two checks, "
+            "which a single-string mutation cannot reverse. Covered by "
+            "test_an_actor_token_does_not_reveal_whether_someone_elses_token_is_live.",
+        ),
+        Mutation(
             "export-ownership-check",
             APP,
             "        if record is None or not (record.client_id == caller.client_id"
@@ -422,9 +525,14 @@ TEST_PATHS: dict[str, list[str]] = {
     "verifier": [
         "tests/unit/test_verifier.py",
         "tests/unit/test_verifier_checks.py",
+        "tests/unit/test_verifier_audit.py",
         "tests/negative/test_properties.py",
     ],
-    "delegation": ["tests/negative/test_hop_proof.py", "tests/unit/test_verifier.py"],
+    "delegation": [
+        "tests/negative/test_hop_proof.py",
+        "tests/negative/test_client_auth_attacks.py",
+        "tests/unit/test_verifier.py",
+    ],
     "exchange": [
         "tests/negative/test_hop_proof.py",
         "tests/unit/test_exchange.py",
@@ -433,6 +541,7 @@ TEST_PATHS: dict[str, list[str]] = {
     ],
     "evidence": [
         "tests/negative/test_evidence_export.py",
+        "tests/negative/test_server_hardening.py",
         "tests/unit/test_issuance.py",
     ],
 }

@@ -69,7 +69,7 @@ def _assertion(
     claims: dict[str, Any] = {
         "iss": signer.client_id,
         "sub": subject,
-        "aud": aud if aud is not None else f"{ISSUER}/token",
+        "aud": aud if aud is not None else ISSUER,
         "jti": str(uuid.uuid4()),
         "iat": int(issued.timestamp()),
         "exp": int((issued + timedelta(seconds=lifetime)).timestamp()),
@@ -143,6 +143,7 @@ def build(**overrides: Any) -> tuple[dict[str, Any], dict[str, Any]]:
 
 
 def _verify(bundle, trusted, **kwargs):
+    kwargs.setdefault("expected_issuer", ISSUER)
     return verify_bundle(bundle, trusted_keys=trusted, **kwargs)
 
 
@@ -410,7 +411,7 @@ def test_check_the_depth_ceiling_with_a_real_chain() -> None:
     }
     trusted = {SUBJECT: agent.jwks(), "one": first.jwks(), "two": second.jwks()}
 
-    result = verify_bundle(bundle, trusted_keys=trusted)
+    result = verify_bundle(bundle, trusted_keys=trusted, expected_issuer=ISSUER)
 
     assert result.ok is False
     assert any("hops deep" in f or "permitted by" in f for f in result.failures), result.failures
@@ -460,6 +461,6 @@ def test_the_same_chain_verifies_when_the_cap_allows_it() -> None:
     }
     trusted = {SUBJECT: agent.jwks(), "one": first.jwks(), "two": second.jwks()}
 
-    result = verify_bundle(bundle, trusted_keys=trusted)
+    result = verify_bundle(bundle, trusted_keys=trusted, expected_issuer=ISSUER)
 
     assert result.ok is True, result.failures

@@ -59,6 +59,7 @@ from typing import Any
 from joserfc import jwt
 from joserfc.jws import extract_compact
 
+from .clientauth import names_only_this_issuer
 from .clients import Client, ClientRegistry
 from .config import SUPPORTED_SIGNING_ALGS, Settings
 from .errors import OAuthError, TemporarilyUnavailable
@@ -293,16 +294,9 @@ def verify_delegation_assertion(
     if verified.get("iss") != expected_delegator:
         raise InvalidDelegation("delegation_claims_tampered")
 
-    audience = verified.get("aud")
-    accepted = {settings.issuer, settings.token_endpoint}
-    aud_values = (
-        {audience}
-        if isinstance(audience, str)
-        else {v for v in audience if isinstance(v, str)}
-        if isinstance(audience, list)
-        else set()
-    )
-    if not aud_values & accepted:
+    # The same rule as for a client assertion, and for the same reason: an
+    # assertion that names another server as well could be replayed there.
+    if not names_only_this_issuer(verified.get("aud"), settings.issuer):
         raise InvalidDelegation("delegation_audience_mismatch")
 
     if verified.get("sub") != expected_subject:

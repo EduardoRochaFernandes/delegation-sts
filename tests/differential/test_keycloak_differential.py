@@ -250,7 +250,7 @@ def test_both_refuse_an_unknown_target(keycloak, ours) -> None:
 
 
 def test_both_refuse_a_client_that_fails_authentication(keycloak, ours) -> None:
-    """Different methods (shared secret there, private_key_jwt here, ADR 0002) and
+    """Different methods (shared secret there, private_key_jwt here, ADR 0009) and
     different codes: Keycloak 401 unauthorized_client, this server 400
     invalid_client (ADR 0003)."""
     theirs = keycloak.exchange(

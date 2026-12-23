@@ -348,6 +348,9 @@ def test_the_assertion_can_cap_the_chain_depth(proving) -> None:
         (None, {"iat": OMIT}),
         (None, {"jti": OMIT}),
         (None, {"aud": "https://evil.example.com"}),
+        # RFC 10070 s4: not the token endpoint, and not the issuer among others.
+        (None, {"aud": "http://localhost:8000/token"}),
+        (None, {"aud": ["http://localhost:8000", "https://evil.example.com"]}),
         (None, {"dlg": OMIT}),
         (None, {"dlg": {"to": "frontend", "scope": "read"}}),  # no max_depth
         (None, {"dlg": {"to": "frontend", "scope": "read", "max_depth": 0}}),

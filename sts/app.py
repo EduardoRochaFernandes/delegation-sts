@@ -189,11 +189,12 @@ def create_app(
     }
 
     def _authenticate(
+        request: Request,
         client_assertion: str | None,
         client_assertion_type: str | None,
         client_id: str | None,
     ) -> Client:
-        return authenticate_client(
+        client = authenticate_client(
             client_assertion=client_assertion,
             client_assertion_type=client_assertion_type,
             registry=registry,
@@ -201,15 +202,23 @@ def create_app(
             settings=settings,
             client_id=client_id,
         )
+        # So that a refusal later in the request is logged against who made it.
+        request.state.client_id = client.client_id
+        return client
 
     @app.exception_handler(OAuthError)
     async def _oauth_error_handler(request: Request, exc: OAuthError) -> JSONResponse:
+        # The wire answer is deliberately uninformative; this line is where the
+        # reason lives. `client` is the authenticated caller when there is one,
+        # otherwise whatever identity the request claimed, which proves nothing.
+        authenticated = getattr(request.state, "client_id", None)
         claimed = exc.claimed_client_id
         audit.info(
-            "auth_failure error=%s reason=%s client=%s path=%s",
+            "request_refused error=%s reason=%s client=%s authenticated=%s path=%s",
             exc.error,
             exc.reason_code,
-            repr(claimed[:64]) if claimed else "-",
+            repr((authenticated or claimed or "")[:64]) if (authenticated or claimed) else "-",
+            "yes" if authenticated else "no",
             request.url.path,
         )
         return exc.to_response()
@@ -241,6 +250,7 @@ def create_app(
 
     @app.post("/token")
     def token(
+        request: Request,
         grant_type: Annotated[str | None, Form()] = None,
         client_assertion: Annotated[str | None, Form()] = None,
         client_assertion_type: Annotated[str | None, Form()] = None,
@@ -260,7 +270,7 @@ def create_app(
         Authentication runs before the grant check: an unauthenticated caller
         must not be able to learn which grants exist by probing.
         """
-        client = _authenticate(client_assertion, client_assertion_type, client_id)
+        client = _authenticate(request, client_assertion, client_assertion_type, client_id)
         _maintain_keys()
 
         if grant_type == TOKEN_EXCHANGE_GRANT:
@@ -402,6 +412,7 @@ def create_app(
 
     @app.post("/introspect")
     def introspect(
+        request: Request,
         token: Annotated[str | None, Form()] = None,
         token_type_hint: Annotated[str | None, Form()] = None,
         client_assertion: Annotated[str | None, Form()] = None,
@@ -411,11 +422,12 @@ def create_app(
         """RFC 7662 introspection, restricted to the token's own client.
 
         A client that is neither the token's owner nor explicitly allowed to
-        introspect gets ``{"active": false}`` rather than an error. RFC 7662 §4
-        is explicit that a richer answer turns this endpoint into an oracle for
-        guessing other clients' tokens.
+        introspect gets ``{"active": false}`` rather than an error. RFC 7662 §2.2
+        recommends saying nothing more about an inactive token, and §4 explains
+        why: a richer answer makes this endpoint an oracle for other clients'
+        tokens.
         """
-        caller = _authenticate(client_assertion, client_assertion_type, client_id)
+        caller = _authenticate(request, client_assertion, client_assertion_type, client_id)
 
         record = lookup_token(token or "", settings=settings, keystore=keystore, store=token_store)
         if record is not None and not (
@@ -433,6 +445,7 @@ def create_app(
 
     @app.post("/revoke")
     def revoke(
+        request: Request,
         token: Annotated[str | None, Form()] = None,
         token_type_hint: Annotated[str | None, Form()] = None,
         client_assertion: Annotated[str | None, Form()] = None,
@@ -442,11 +455,12 @@ def create_app(
         """RFC 7009 revocation.
 
         Always answers 200, including for an unknown token or one belonging to
-        another client: RFC 7009 §2.2 requires it for an invalid token, and
-        answering differently for someone else's token would confirm that it
-        exists.
+        another client. RFC 7009 §2.2 requires it for an invalid token. For
+        someone else's token §2.1 says the request "is refused and the client is
+        informed"; this server deliberately does not inform, because doing so
+        would confirm that the token exists.
         """
-        caller = _authenticate(client_assertion, client_assertion_type, client_id)
+        caller = _authenticate(request, client_assertion, client_assertion_type, client_id)
 
         # token_type_hint is only a hint. RFC 7009 §2.1 requires the server to
         # extend its search beyond it rather than refuse, so a stock client that
@@ -465,6 +479,7 @@ def create_app(
 
     @app.post("/evidence")
     def evidence(
+        request: Request,
         token: Annotated[str | None, Form()] = None,
         client_assertion: Annotated[str | None, Form()] = None,
         client_assertion_type: Annotated[str | None, Form()] = None,
@@ -488,7 +503,7 @@ def create_app(
         is live. That is the same missing persistence as the signing keys, and
         is recorded in docs/threat-model.md.
         """
-        caller = _authenticate(client_assertion, client_assertion_type, client_id)
+        caller = _authenticate(request, client_assertion, client_assertion_type, client_id)
 
         record = lookup_token(token or "", settings=settings, keystore=keystore, store=token_store)
         if record is None or not (record.client_id == caller.client_id or caller.may_introspect):

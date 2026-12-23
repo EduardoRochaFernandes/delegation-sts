@@ -21,7 +21,7 @@ says plainly that it is unsafe against cached verifiers.
 
 Key ids are RFC 7638 JWK thumbprints, so a ``kid`` is derived from the public key
 rather than assigned. Two parties can therefore compute the same ``kid`` for the
-same key independently, which the offline verifier (Phase 4) relies on.
+same key independently.
 
 Security note
 -------------

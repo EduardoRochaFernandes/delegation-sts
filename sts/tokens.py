@@ -382,7 +382,7 @@ def issue_access_token(
     record_ = IssuedToken(
         jti=jti,
         client_id=client.client_id,
-        # RFC 9068 §2.2.1: with no resource owner, sub identifies the client.
+        # RFC 9068 §2.2: with no resource owner, sub identifies the client.
         subject=client.client_id,
         audience=audience,
         scope=frozenset(scope),
@@ -454,8 +454,9 @@ def introspection_response(
 ) -> dict[str, object]:
     """Build an RFC 7662 §2.2 response.
 
-    An inactive token yields ``{"active": false}`` and nothing else: RFC 7662 §4
-    warns that any extra detail turns introspection into an oracle.
+    An inactive token yields ``{"active": false}`` and nothing else, as RFC 7662
+    §2.2 recommends; §4 explains how extra detail turns introspection into an
+    oracle.
     """
     now = now or datetime.now(UTC)
     # Checked along the parent chain, not just on this record: a token derived

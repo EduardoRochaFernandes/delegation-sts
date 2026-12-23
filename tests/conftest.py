@@ -99,7 +99,7 @@ class RegisteredClient:
         payload: dict[str, Any] = {
             "iss": self.client_id,
             "sub": self.client_id,
-            "aud": settings.token_endpoint,
+            "aud": settings.issuer,
             "jti": str(uuid.uuid4()),
             "iat": int(now.timestamp()),
             "exp": int((now + timedelta(seconds=lifetime_seconds)).timestamp()),
@@ -140,7 +140,7 @@ class RegisteredClient:
         payload: dict[str, Any] = {
             "iss": self.client_id,
             "sub": subject,
-            "aud": settings.token_endpoint,
+            "aud": settings.issuer,
             "jti": str(uuid.uuid4()),
             "iat": int(now.timestamp()),
             "exp": int((now + timedelta(seconds=lifetime_seconds)).timestamp()),

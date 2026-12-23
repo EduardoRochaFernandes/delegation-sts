@@ -1,7 +1,8 @@
 """Replay protection for client assertions (RFC 7523 §3, item 7).
 
-RFC 7523 requires the authorization server to reject a reused ``jti`` within the
-assertion's validity window, but leaves the mechanism to the implementer.
+RFC 7523 makes this optional: a server MAY keep the ``jti`` values it has seen.
+This one requires a ``jti`` and refuses a reused one for as long as the
+assertion would still be accepted.
 
 Three decisions worth defending
 -------------------------------

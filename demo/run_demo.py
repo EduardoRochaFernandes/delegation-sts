@@ -1,6 +1,6 @@
 """The five-minute demo, as a script.
 
-Builds a three-hop delegation chain in-process, exports an evidence bundle,
+Builds a delegation chain of three parties (two hops) in-process, exports an evidence bundle,
 verifies it offline, then tampers with one stored assertion and verifies again.
 The second run must fail and name the broken link.
 

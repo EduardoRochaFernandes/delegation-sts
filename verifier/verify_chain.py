@@ -1,7 +1,11 @@
 """Offline verifier for a delegation chain.
 
-    python -m verifier.verify_chain bundle.json --registry clients.json [--issuer URL]
-    python -m verifier.verify_chain bundle.json --keys trusted_keys.json [--issuer URL]
+    python -m verifier.verify_chain bundle.json --registry clients.json --issuer URL
+    python -m verifier.verify_chain bundle.json --keys trusted_keys.json --issuer URL
+
+``--issuer`` is required as well: a bundle names its own issuer, so one taken
+from a different deployment is perfectly consistent with itself. You say which
+deployment you are auditing; the bundle does not get to.
 
 Answers one question: **can every hop in this chain be shown to have been
 authorised, by someone who does not trust the token service?**
@@ -26,11 +30,20 @@ What a PASS does not establish
 ------------------------------
 A delegator signs four things: who it delegates to, over which subject, with
 which scope ceiling, and after which earlier hops. A PASS proves those, hop by
-hop. Everything else in a bundle is the server's own record and is checked only
-for consistency: each token's audience, its issue and expiry times, whether it
-was revoked, the identifier of the newest token, and the scope of the first
-token, which no delegation produced. Someone who can rewrite a bundle can
-change those without detection. The output says so every time.
+hop: **the delegators authorised a chain of this shape.**
+
+It does not prove that the server issued these tokens. The records in a bundle
+are the server's own account, checked only for consistency, and someone who can
+write a bundle can change them undetected, or type one by hand around a single
+genuine assertion: that any of these tokens existed, and their identifiers; each
+token's audience and its issue and expiry times; whether it was revoked; the
+scope of the first token, which no delegation produced; and each later token's
+exact scope, anywhere inside what was delegated. The output says so every time.
+
+When the trust anchor is the registry file, two of its other facts are used
+too: a client the registry marks inactive is not trusted as a signer (pass
+``--include-inactive`` to audit a chain from before it was disabled), and no
+record may give a client a scope the registry does not allow it.
 
 Time, for an audit that happens later
 -------------------------------------
@@ -41,12 +54,16 @@ verification therefore does **not** check expiry. Instead:
 
 * ``iat`` must precede ``exp`` and the lifetime must be within the permitted
   bound, which is a property of the assertion itself and does not decay; and
-* each assertion must have been valid **at the moment the token was issued**,
-  taken from the hop record, or from ``--as-of`` when the auditor supplies one.
+* each assertion must have been valid **at the moment its token was issued**,
+  as recorded in the bundle, with the clock tolerance the server itself allows
+  (``--skew``, 60 seconds by default). Without the tolerance, evidence the server
+  rightly accepted from a delegator whose clock ran slightly ahead failed here.
 
-The record-derived time is bundle-supplied, so on its own it only establishes
-internal consistency. ``--as-of`` is how an auditor pins it to something they
-know independently.
+That issue time is the server's word, so on its own this is a consistency
+check. ``--as-of`` anchors it to something the auditor knows independently: a
+moment at which the newest token was seen in use, from a resource server's log
+for instance. Then no assertion in the chain may be dated after that moment, and
+the moment must fall inside the newest token's recorded life.
 
 Independence
 ------------
@@ -64,6 +81,7 @@ import argparse
 import base64
 import hashlib
 import json
+import math
 import sys
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -71,6 +89,7 @@ from pathlib import Path
 from typing import Any
 
 import jwt as pyjwt
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
 from jwt import PyJWKSet
 
 DELEGATION_TYP = "dlg+jwt"
@@ -81,6 +100,16 @@ MAX_ASSERTION_LIFETIME_SECONDS = 300
 
 #: Must match the server's ``MAX_CHAIN_DEPTH``.
 MAX_CHAIN_DEPTH = 10
+
+#: Tolerance on time comparisons; the server's own default.
+DEFAULT_CLOCK_SKEW_SECONDS = 60
+
+#: Largest timestamp treated as a real instant (the year 9999). Beyond it the
+#: standard library cannot represent the time and comparisons stop meaning much.
+MAX_TIMESTAMP = 253_402_300_799
+
+#: Prefix of the failure recorded when a check raised instead of deciding.
+INTERNAL_ERROR = "verifier error (treated as a failure)"
 
 
 def _b64(raw: bytes) -> str:
@@ -141,6 +170,24 @@ def _trusted_key(trusted_keys: dict[str, Any], client_id: Any, kid: str):
     return None
 
 
+def _is_identifier(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _is_time(value: Any) -> bool:
+    """A JSON number that is a real instant: not a bool, not NaN, not infinite."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and abs(value) < MAX_TIMESTAMP
+    )
+
+
+def _algorithm_for(key: Any) -> str:
+    return "RS256" if isinstance(key, RSAPublicKey) else "ES256"
+
+
 def _scope_of(record: dict[str, Any]) -> set[str] | None:
     """A record's scope as a set, or ``None`` if it is not a list of strings."""
     scope = record.get("scope")
@@ -162,42 +209,73 @@ def _parse_time(value: Any) -> datetime | None:
 
 
 def verify_bundle(
-    bundle: dict[str, Any],
+    bundle: Any,
     *,
-    trusted_keys: dict[str, Any],
-    expected_issuer: str | None = None,
+    trusted_keys: Any,
+    expected_issuer: str,
     as_of: datetime | None = None,
+    clock_skew_seconds: int = DEFAULT_CLOCK_SKEW_SECONDS,
+    scope_limits: dict[str, set[str]] | None = None,
 ) -> Result:
-    """Verify every hop in a bundle, oldest first.
+    """Verify every hop in a bundle, oldest first. Always returns a verdict.
 
     :param trusted_keys: client id -> JWK Set, supplied by the auditor. Required:
         a chain cannot be verified without knowing whose keys to trust.
+    :param expected_issuer: the deployment being audited. Required: a bundle
+        names its own issuer, and one from another deployment is consistent
+        with itself, so without this it would verify.
+    :param as_of: a moment at which the auditor independently knows the newest
+        token was in use.
+    :param clock_skew_seconds: tolerance on every time comparison. It should be
+        the tolerance the server applied when it accepted the assertions.
+    :param scope_limits: client id -> the scopes that client may ever hold, from
+        the registry. A record claiming more for a client is refused.
     """
     result = Result()
     try:
-        _verify(bundle, trusted_keys, expected_issuer, as_of, result)
+        _verify(
+            bundle,
+            trusted_keys,
+            expected_issuer,
+            as_of,
+            result,
+            skew=max(0, int(clock_skew_seconds)),
+            scope_limits=scope_limits or {},
+        )
     except _Stop:
         pass
+    except Exception as exc:  # noqa: BLE001
+        # An auditor's tool is run on files written by other people, some of
+        # them hostile, and "it crashed" must never be mistaken for "it passed".
+        # The property tests fail on this message, so it is a net under the
+        # checks above, not a substitute for them.
+        result.fail(f"{INTERNAL_ERROR}: {type(exc).__name__}: {exc}")
     return result
 
 
 def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
-    bundle: dict[str, Any],
-    trusted_keys: dict[str, Any],
-    expected_issuer: str | None,
+    bundle: Any,
+    trusted_keys: Any,
+    expected_issuer: str,
     as_of: datetime | None,
     result: Result,
+    *,
+    skew: int,
+    scope_limits: dict[str, set[str]],
 ) -> None:
     version = bundle.get("version") if isinstance(bundle, dict) else None
     if version != 1:
         result.fail(f"unsupported bundle version {version!r}")
         raise _Stop
-    if not trusted_keys:
+    if not isinstance(trusted_keys, dict) or not trusted_keys:
         result.fail("no trusted keys supplied; a chain cannot be verified without a trust anchor")
+        raise _Stop
+    if not isinstance(expected_issuer, str) or not expected_issuer:
+        result.fail("no expected issuer supplied; say which deployment is being audited")
         raise _Stop
 
     issuer = bundle.get("issuer")
-    if expected_issuer is not None and issuer != expected_issuer:
+    if issuer != expected_issuer:
         result.fail(f"bundle issuer {issuer!r} is not the expected {expected_issuer!r}")
         raise _Stop
 
@@ -226,6 +304,29 @@ def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
         if _scope_of(hop) is None:
             result.fail(f"record {hop.get('jti')!r} has a scope that is not a list of strings")
             raise _Stop
+        # `None == None` is how a record with no delegatee once matched an
+        # assertion that named nobody. Every identifier has to be a real one.
+        for name in ("jti", "client_id", "subject"):
+            if not _is_identifier(hop.get(name)):
+                result.fail(f"record {hop.get('jti')!r} has no usable {name}")
+                raise _Stop
+    identifiers = [hop["jti"] for hop in hops]
+    if len(set(identifiers)) != len(identifiers):
+        result.fail("two records in the bundle share a token identifier")
+        raise _Stop
+    for hop in hops:
+        beyond = _scope_of(hop) - scope_limits.get(hop["client_id"], _scope_of(hop))  # type: ignore[operator]
+        if beyond:
+            result.fail(
+                f"record {hop['jti']} gives {hop['client_id']!r} scope {sorted(beyond)}, which "
+                "the registry does not allow that client to hold"
+            )
+            raise _Stop
+        if hop.get("revoked_at"):
+            result.warnings.append(
+                f"record {hop['jti']} is marked revoked at {hop.get('revoked_at')} (the "
+                "server's word; a PASS says nothing about whether a token was usable)"
+            )
 
     # The bundle says which token it is about; that must be its newest record,
     # or a bundle for one chain could be passed off as evidence for another.
@@ -281,12 +382,18 @@ def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
             "subject": subject,
             "scope": sorted(previous_scope),
             "verified": True,
+            "revoked_at": root.get("revoked_at"),
         }
     )
 
     for depth, hop in enumerate(hops[1:], start=1):
         jti = hop.get("jti")
-        record: dict[str, Any] = {"jti": jti, "role": "delegated", "verified": False}
+        record: dict[str, Any] = {
+            "jti": jti,
+            "role": "delegated",
+            "verified": False,
+            "revoked_at": hop.get("revoked_at"),
+        }
 
         try:
             if hop.get("parent_jti") != previous_jti:
@@ -332,7 +439,10 @@ def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
                 claims = pyjwt.decode(
                     raw,
                     key=key,
-                    algorithms=["ES256", "RS256"],
+                    # Decided by the trusted key, not by the assertion's header:
+                    # an RSA `alg` over an EC key used to raise inside the
+                    # library instead of failing the hop.
+                    algorithms=[_algorithm_for(key)],
                     # Expiry is checked against the issuance time below, not the wall
                     # clock: an audit happens long after a 300-second assertion dies.
                     options={
@@ -343,24 +453,19 @@ def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
                         "require": ["iss", "sub", "exp", "iat", "jti"],
                     },
                 )
-            except pyjwt.InvalidTokenError as exc:
+            except Exception as exc:  # noqa: BLE001 - whatever went wrong, it did not verify
                 raise _HopFail(
                     f"assertion signature does not verify ({exc})", "bad signature"
                 ) from exc
 
             # Audience: the assertion must have been minted for *this* deployment.
+            # The issuer identifier and nothing else, as the server requires
+            # (RFC 10070 s4): an assertion that also names another deployment
+            # could have been collected there.
             audience = claims.get("aud")
-            aud_values = (
-                {audience}
-                if isinstance(audience, str)
-                else {v for v in audience if isinstance(v, str)}
-                if isinstance(audience, list)
-                else set()
-            )
-            accepted = {issuer, f"{issuer}/token"} if isinstance(issuer, str) else set()
-            if not aud_values & accepted:
+            if audience != issuer and audience != [issuer]:
                 raise _HopFail(
-                    f"assertion audience {sorted(aud_values)} does not name this issuer",
+                    f"assertion audience {audience!r} is not exactly this issuer",
                     "wrong audience",
                 )
 
@@ -377,6 +482,8 @@ def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
             grant = claims.get("dlg")
             if not isinstance(grant, dict):
                 raise _HopFail("assertion carries no dlg grant", "no grant")
+            if not _is_identifier(grant.get("to")):
+                raise _HopFail("assertion does not name who it delegates to", "no delegatee")
             if grant.get("to") != hop.get("client_id"):
                 raise _HopFail(
                     f"assertion delegates to {grant.get('to')!r}, but the token was issued to "
@@ -393,8 +500,8 @@ def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
 
             # Lifetime sanity, which does not decay with time.
             iat, exp = claims.get("iat"), claims.get("exp")
-            if not isinstance(iat, (int, float)) or not isinstance(exp, (int, float)):
-                raise _HopFail("assertion iat/exp are not numeric", "bad times")
+            if not _is_time(iat) or not _is_time(exp):
+                raise _HopFail("assertion iat/exp are not finite numbers", "bad times")
             if exp <= iat:
                 raise _HopFail("assertion expires before it was issued", "bad times")
             if exp - iat > MAX_ASSERTION_LIFETIME_SECONDS:
@@ -404,15 +511,25 @@ def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
                     "lifetime too long",
                 )
 
-            # Never skipped: every record was shown above to carry a usable time.
-            reference = as_of or _parse_time(hop.get("issued_at"))
-            if reference is None:
+            # Was the assertion valid when the server says it issued the token?
+            # With the same tolerance the server allowed itself: it accepts an
+            # assertion dated slightly ahead of its own clock, or just expired,
+            # and evidence it accepted must not fail here for that alone.
+            issued = _parse_time(hop.get("issued_at"))
+            if issued is None:  # unreachable: every record was checked above
                 raise _HopFail("no time to check the assertion against", "bad times")
-            stamp = reference.timestamp()
-            if not (iat <= stamp <= exp):
+            if not (iat - skew <= issued.timestamp() <= exp + skew):
                 raise _HopFail(
-                    f"assertion was not valid at {reference.isoformat()} "
-                    f"(valid {int(iat)}..{int(exp)})",
+                    f"assertion was not valid when its token was issued, at "
+                    f"{issued.isoformat()} (valid {int(iat)}..{int(exp)}, tolerance {skew}s)",
+                    "not valid at that time",
+                )
+            # Nothing in the chain can be dated after the moment the auditor
+            # knows the newest token was in use.
+            if as_of is not None and iat - skew > as_of.timestamp():
+                raise _HopFail(
+                    f"assertion is dated after {as_of.isoformat()}, when the chain was "
+                    "already in use",
                     "not valid at that time",
                 )
 
@@ -493,9 +610,25 @@ def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
         expected_delegator = hop.get("client_id")
         previous_jti = jti
 
+    if as_of is not None:
+        newest = hops[-1]
+        begins = _parse_time(newest.get("issued_at"))
+        ends = _parse_time(newest.get("expires_at"))
+        if begins is None or ends is None:  # unreachable, as above
+            result.fail("newest record has no usable times")
+            raise _Stop
+        moment = as_of.timestamp()
+        if not (begins.timestamp() - skew <= moment <= ends.timestamp() + skew):
+            result.fail(
+                f"the newest token was not live at {as_of.isoformat()}: its record runs "
+                f"{begins.isoformat()} to {ends.isoformat()}"
+            )
+            raise _Stop
 
-def _render(result: Result, bundle: dict[str, Any]) -> str:
-    lines = [f"chain for {bundle.get('subject_jti')}  (issuer {bundle.get('issuer')})", ""]
+
+def _render(result: Result, bundle: Any) -> str:
+    described = bundle if isinstance(bundle, dict) else {}
+    lines = [f"chain for {described.get('subject_jti')}  (issuer {described.get('issuer')})", ""]
     for i, hop in enumerate(result.hops):
         mark = "ok  " if hop.get("verified") else "FAIL"
         if hop["role"] == "root":
@@ -509,6 +642,8 @@ def _render(result: Result, bundle: dict[str, Any]) -> str:
                 lines.append(f"           link:  {hop.get('chain_hash')}")
             else:
                 lines.append(f"           error: {hop.get('error')}")
+        if hop.get("revoked_at"):
+            lines.append(f"           REVOKED at {hop['revoked_at']}, according to the server")
     lines.append("")
     for warning in result.warnings:
         lines.append(f"  warning: {warning}")
@@ -519,8 +654,10 @@ def _render(result: Result, bundle: dict[str, Any]) -> str:
         lines.append("       had to authorise it; every link recomputes; scope never widens.")
         lines.append("")
         lines.append("       Taken on the server's word, because no delegator signs them:")
-        lines.append("       each token's audience and times, whether it was revoked, and")
-        lines.append("       the scope of the first token.")
+        lines.append("       that these tokens were issued at all, and their identifiers;")
+        lines.append("       each token's audience and times, and whether it was revoked;")
+        lines.append("       the first token's scope, and each later token's exact scope")
+        lines.append("       within what was delegated.")
     else:
         lines.append("FAIL")
         for failure in result.failures:
@@ -528,22 +665,41 @@ def _render(result: Result, bundle: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def keys_from_registry(registry: Any) -> dict[str, Any]:
+def keys_from_registry(registry: Any, *, include_inactive: bool = False) -> dict[str, Any]:
     """Turn a client registry document into the trusted-keys shape.
 
     The registry is the natural trust anchor: it is a file of public keys that a
     deployment already keeps under change control. Reading it here means an
     auditor needs nothing from the running server except the bundle itself.
+
+    A client marked ``"active": false`` is left out, so a hop it signed does not
+    verify. The registry records that a client is disabled, not when, and a
+    disabled client is most often one whose key is no longer trusted.
     """
     clients = registry.get("clients") if isinstance(registry, dict) else None
     if not isinstance(clients, dict):
         raise ValueError("registry has no 'clients' object")
     trusted: dict[str, Any] = {}
     for client_id, entry in clients.items():
-        jwks = entry.get("jwks") if isinstance(entry, dict) else None
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("active", True) is not True and not include_inactive:
+            continue
+        jwks = entry.get("jwks")
         if isinstance(jwks, list) and jwks:
             trusted[client_id] = {"keys": jwks}
     return trusted
+
+
+def scope_limits_from_registry(registry: Any) -> dict[str, set[str]]:
+    """client id -> the scopes the registry lets that client hold."""
+    clients = registry.get("clients") if isinstance(registry, dict) else None
+    limits: dict[str, set[str]] = {}
+    for client_id, entry in (clients if isinstance(clients, dict) else {}).items():
+        allowed = entry.get("allowed_scopes", []) if isinstance(entry, dict) else []
+        if isinstance(allowed, list):
+            limits[client_id] = {scope for scope in allowed if isinstance(scope, str)}
+    return limits
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -564,19 +720,46 @@ def main(argv: list[str] | None = None) -> int:
         help="the client registry file (clients.json) as the trust anchor, taken from "
         "wherever it is kept under change control - not from the server being audited.",
     )
-    parser.add_argument("--issuer", help="issuer the bundle must claim")
-    parser.add_argument("--as-of", help="ISO time the chain is being audited as of")
+    parser.add_argument(
+        "--issuer",
+        required=True,
+        help="the deployment being audited, e.g. https://sts.example.com. Required: a "
+        "bundle from another deployment is consistent with itself.",
+    )
+    parser.add_argument(
+        "--as-of",
+        help="ISO time at which you independently know the newest token was in use",
+    )
+    parser.add_argument(
+        "--skew",
+        type=int,
+        default=DEFAULT_CLOCK_SKEW_SECONDS,
+        help="clock tolerance in seconds; use the server's (default %(default)s)",
+    )
+    parser.add_argument(
+        "--include-inactive",
+        action="store_true",
+        help="with --registry: also trust clients the registry marks inactive",
+    )
     parser.add_argument("--json", action="store_true", help="machine-readable output")
     args = parser.parse_args(argv)
 
+    limits: dict[str, set[str]] | None = None
     try:
         bundle = json.loads(args.bundle.read_text(encoding="utf-8"))
         if args.keys:
             trusted = json.loads(args.keys.read_text(encoding="utf-8"))
+            if not isinstance(trusted, dict):
+                raise ValueError("--keys must be an object mapping client id to a JWK Set")
         else:
-            trusted = keys_from_registry(json.loads(args.registry.read_text(encoding="utf-8")))
+            registry = json.loads(args.registry.read_text(encoding="utf-8"))
+            trusted = keys_from_registry(registry, include_inactive=args.include_inactive)
+            limits = scope_limits_from_registry(registry)
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         print(f"cannot read input: {exc}", file=sys.stderr)
+        return 2
+    if args.skew < 0:
+        print("--skew must not be negative", file=sys.stderr)
         return 2
 
     as_of = _parse_time(args.as_of) if args.as_of else None
@@ -584,7 +767,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"cannot parse --as-of {args.as_of!r}", file=sys.stderr)
         return 2
 
-    result = verify_bundle(bundle, trusted_keys=trusted, expected_issuer=args.issuer, as_of=as_of)
+    result = verify_bundle(
+        bundle,
+        trusted_keys=trusted,
+        expected_issuer=args.issuer,
+        as_of=as_of,
+        clock_skew_seconds=args.skew,
+        scope_limits=limits,
+    )
 
     if args.json:
         print(

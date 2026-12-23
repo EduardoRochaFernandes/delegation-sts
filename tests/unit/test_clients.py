@@ -111,29 +111,18 @@ def test_malformed_file_is_a_clear_error(tmp_path) -> None:
         ClientRegistry.from_file(path)
 
 
-def test_the_shipped_example_registry_is_well_formed() -> None:
-    """The example cannot be loaded (its keys are placeholders), but it must not
-    be *malformed* -- a broken example is a broken first impression."""
-    import pathlib
+def test_the_example_registry_in_the_repository_loads() -> None:
+    """It shipped with placeholder keys, so copying it as its own comment
+    suggested stopped the server at start-up."""
+    from pathlib import Path
 
-    path = pathlib.Path(__file__).resolve().parents[2] / "clients.example.json"
-    data = json.loads(path.read_text(encoding="utf-8"))
+    example = Path(__file__).resolve().parents[2] / "clients.example.json"
 
-    assert set(data) == {"_comment", "clients"}
-    assert data["clients"], "the example must define at least one client"
-    for client_id, entry in data["clients"].items():
-        assert entry["jwks"], f"{client_id} has no keys"
+    registry = ClientRegistry.from_file(example)
+
+    assert len(registry) == 4
+    assert registry.get("decommissioned-bot").active is False
+    assert registry.get("orders-api").may_introspect is True
+    for entry in json.loads(example.read_text(encoding="utf-8"))["clients"].values():
         for jwk in entry["jwks"]:
-            assert jwk["kid"], f"{client_id} has a key with no kid"
-            assert not PRIVATE_JWK_MEMBERS & set(jwk), (
-                f"{client_id}: the example ships private key material"
-            )
-        assert set(entry) <= {
-            "name",
-            "kind",
-            "allowed_scopes",
-            "max_delegation_depth",
-            "active",
-            "jwks",
-            "may_introspect",
-        }, f"{client_id} has a field the registry loader ignores"
+            assert not PRIVATE_JWK_MEMBERS & set(jwk), "the example ships private key material"

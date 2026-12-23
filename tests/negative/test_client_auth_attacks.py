@@ -78,7 +78,7 @@ def test_alg_none_is_refused(registered_client, settings, registry, jti_cache) -
     claims = {
         "iss": registered_client.client_id,
         "sub": registered_client.client_id,
-        "aud": settings.token_endpoint,
+        "aud": settings.issuer,
         "jti": str(uuid.uuid4()),
         "exp": int((datetime.now(UTC) + timedelta(seconds=60)).timestamp()),
     }
@@ -116,7 +116,7 @@ def test_symmetric_algorithm_is_refused(registered_client, settings, registry, j
         {
             "iss": registered_client.client_id,
             "sub": registered_client.client_id,
-            "aud": settings.token_endpoint,
+            "aud": settings.issuer,
             "jti": str(uuid.uuid4()),
             "exp": int((datetime.now(UTC) + timedelta(seconds=60)).timestamp()),
         },
@@ -183,7 +183,7 @@ def test_another_registered_clients_key_cannot_sign_for_this_client(
         {
             "iss": registered_client.client_id,
             "sub": registered_client.client_id,
-            "aud": settings.token_endpoint,
+            "aud": settings.issuer,
             "jti": str(uuid.uuid4()),
             "exp": int((datetime.now(UTC) + timedelta(seconds=60)).timestamp()),
         },
@@ -267,6 +267,16 @@ def test_every_required_claim_is_required(
         "",
         ["https://a", "https://b"],
         123,
+        # RFC 10070 s4: the token endpoint URL "MUST NOT be used as an audience
+        # value", and the issuer must be the SOLE value.
+        "http://localhost:8000/token",
+        ["http://localhost:8000", "https://other.example"],
+        ["https://other.example", "http://localhost:8000"],
+        ["http://localhost:8000", "http://localhost:8000/token"],
+        ["http://localhost:8000", "http://localhost:8000"],
+        [],
+        None,
+        {"http://localhost:8000": True},
     ],
 )
 def test_wrong_audience_is_refused(aud, registered_client, settings, registry, jti_cache) -> None:
@@ -280,24 +290,15 @@ def test_wrong_audience_is_refused(aud, registered_client, settings, registry, j
     )
 
 
-def test_issuer_is_an_accepted_audience(registered_client, settings, registry, jti_cache) -> None:
-    """Documented in ADR 0002: both the issuer and the token endpoint are valid."""
-    client = _auth(
-        registered_client, settings, registry, jti_cache, claims={"aud": settings.issuer}
-    )
-    assert client.client_id == registered_client.client_id
-
-
-def test_audience_array_containing_the_right_value_is_accepted(
-    registered_client, settings, registry, jti_cache
+@pytest.mark.parametrize("shape", ["string", "one-element array"])
+def test_the_issuer_alone_is_the_accepted_audience(
+    shape, registered_client, settings, registry, jti_cache
 ) -> None:
-    client = _auth(
-        registered_client,
-        settings,
-        registry,
-        jti_cache,
-        claims={"aud": ["https://other", settings.token_endpoint]},
-    )
+    """RFC 10070 s4, which replaced RFC 7523's looser wording. ADR 0009."""
+    aud = settings.issuer if shape == "string" else [settings.issuer]
+
+    client = _auth(registered_client, settings, registry, jti_cache, claims={"aud": aud})
+
     assert client.client_id == registered_client.client_id
 
 

@@ -41,8 +41,8 @@ from .replay import MAX_JTI_LENGTH, JtiCache, ReplayCacheFull
 CLIENT_ASSERTION_TYPE = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"  # noqa: S105
 
 #: Longest assertion lifetime accepted, measured from ``iat`` when present and
-#: otherwise from receipt. RFC 7523 §3 item 6 permits rejecting assertions with
-#: an unreasonably long validity. Note the effective bound against ``now`` is
+#: otherwise from receipt. RFC 7523 §3 item 4 lets a server reject an ``exp``
+#: unreasonably far in the future. Note the effective bound against ``now`` is
 #: this plus ``clock_skew_seconds``; the exact rule is in ``_check_times``.
 MAX_ASSERTION_LIFETIME = timedelta(seconds=300)
 
@@ -108,28 +108,26 @@ def _unverified(assertion: str) -> tuple[dict[str, Any], dict[str, Any]]:
     return signature.headers(), claims
 
 
-def _accepted_audiences(settings: Settings) -> frozenset[str]:
-    """Values accepted in ``aud``.
+def names_only_this_issuer(audience: Any, issuer: str) -> bool:
+    """Whether ``aud`` is this server's issuer identifier and nothing else.
 
-    RFC 7523 §3 requires a value identifying the authorization server. The token
-    endpoint URL and the issuer are both in wide use; both are accepted, and both
-    are bound to this server. See ``docs/adr/0002-client-assertion-audience.md``.
+    RFC 10070 s4 (November 2026) replaced RFC 7523's "a value that identifies
+    the authorization server": for client authentication the issuer identifier
+    MUST be the **sole** audience value, and the token endpoint URL MUST NOT be
+    used. An assertion that also names somewhere else is one that somewhere else
+    could have been tricked into asking for - the audience-injection problem
+    the update exists to close. See ``docs/adr/0009-assertion-audience.md``.
+
+    RFC 7519 s4.1.3 allows a string or an array, so a one-element array holding
+    the issuer is the same statement and is accepted.
     """
-    return frozenset({settings.issuer, settings.token_endpoint})
+    if isinstance(audience, str):
+        return audience == issuer
+    return isinstance(audience, list) and audience == [issuer]
 
 
 def _check_audience(claims: dict[str, Any], settings: Settings) -> None:
-    raw = claims.get("aud")
-    accepted = _accepted_audiences(settings)
-    # RFC 7519 §4.1.3 allows a string or an array of strings. Non-string members
-    # are ignored rather than crashing: `aud: [[1]]` must be a clean rejection.
-    if isinstance(raw, str):
-        matched = raw in accepted
-    elif isinstance(raw, list):
-        matched = any(isinstance(v, str) and v in accepted for v in raw)
-    else:
-        matched = False
-    if not matched:
+    if not names_only_this_issuer(claims.get("aud"), settings.issuer):
         raise InvalidClient("audience_mismatch")
 
 

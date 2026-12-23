@@ -9,7 +9,7 @@ an operator would:
    keys;
 2. starts the STS with ``uvicorn`` as a **separate process**, configured only
    through environment variables;
-3. runs a three-hop delegation chain against it over HTTP;
+3. runs a delegation chain of three parties (two hops) against it over HTTP;
 4. asks the server for the evidence bundle (``POST /evidence``);
 5. runs the offline verifier as **another separate process**, giving it the
    registry file as its trust anchor;

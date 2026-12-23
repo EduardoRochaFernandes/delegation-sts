@@ -315,7 +315,7 @@ def test_the_audit_log_is_written_once_logging_is_configured(capsys) -> None:
         sts_logger.propagate, sts_logger.level = before[1], before[2]
 
     assert "sts.audit" in written
-    assert "auth_failure" in written
+    assert "request_refused" in written
     assert "reason=" in written
 
 

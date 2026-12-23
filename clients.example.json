@@ -1,14 +1,17 @@
 {
   "_comment": [
-    "Example client registry. Copy to clients.json and set STS_CLIENT_REGISTRY_PATH.",
-    "PUBLIC KEYS ONLY. The server refuses to start if any entry contains private",
-    "key material (d, p, q, dp, dq, qi, k): the client keeps its private key and",
-    "proves possession by signing an assertion with it.",
-    "The 'kid' must be the key's RFC 7638 thumbprint, which is what the client",
-    "puts in its assertion header.",
-    "To generate a keypair: .venv/Scripts/python.exe -c \"from joserfc.jwk import ECKey; import json; k=ECKey.generate_key('P-256', auto_kid=True); print(json.dumps({'public': k.as_dict(private=False) | {'kid': k.thumbprint(), 'use': 'sig', 'alg': 'ES256'}, 'private_KEEP_SECRET': k.as_dict(private=True) | {'kid': k.thumbprint()}}, indent=2))\"",
-    "Set STS_RESOURCE_AUDIENCES to the resource identifiers this server mints for, e.g. STS_RESOURCE_AUDIENCES='[\"https://api.example.com/inventory\"]'. With none set the token endpoint returns invalid_target (see ADR 0004).",
-    "may_introspect lets a client introspect tokens issued to OTHER clients. A resource server needs it; an agent does not. It does NOT grant revocation."
+    "An example client registry: the shape of the file STS_CLIENT_REGISTRY_PATH points at.",
+    "It loads, but nobody can authenticate with it: these are real public keys whose",
+    "private halves were thrown away. For a registry you can actually use, with the",
+    "matching private keys, run:",
+    "    python -m demo.live prepare --registry-dir demo-data --keys-dir demo-data",
+    "PUBLIC KEYS ONLY. The server refuses to start if any entry contains private key",
+    "material (d, p, q, dp, dq, qi, k): a client keeps its private key and proves",
+    "possession by signing with it.",
+    "'kid' is whatever the client puts in its assertion header. The RFC 7638 thumbprint",
+    "is used here and is a good choice; the server only requires it to be unique per client.",
+    "Unknown fields are refused, so a misspelt one cannot be silently ignored.",
+    "docs/operating.md describes every field."
   ],
   "clients": {
     "inventory-agent": {
@@ -17,41 +20,69 @@
       "allowed_scopes": [
         "inventory.read"
       ],
-      "max_delegation_depth": 2,
+      "max_delegation_depth": 0,
       "active": true,
       "jwks": [
         {
-          "kty": "EC",
           "crv": "P-256",
-          "x": "REPLACE_WITH_BASE64URL_X_COORDINATE",
-          "y": "REPLACE_WITH_BASE64URL_Y_COORDINATE",
-          "kid": "REPLACE_WITH_RFC7638_THUMBPRINT",
+          "x": "pxQ56_xEksvViUdkPOQB8Qgs6V_Re8PxorcH-jDjo6s",
+          "y": "ePEmMzsDCmUERHqMBSDkH1ONOgPxQwVdRIzb9L1RqXE",
+          "kty": "EC",
+          "kid": "BoPg8TJzg71GY41lOJmaYk8OO8pqLHjvHt8784t-i5s",
+          "use": "sig",
+          "alg": "ES256"
+        }
+      ]
+    },
+    "inventory-api": {
+      "name": "Inventory service: receives the agent's token and may call onward",
+      "kind": "service",
+      "allowed_scopes": [
+        "inventory.read"
+      ],
+      "max_delegation_depth": 2,
+      "serves_audiences": [
+        "https://api.example.com/inventory"
+      ],
+      "may_target_audiences": [
+        "https://api.example.com/orders"
+      ],
+      "active": true,
+      "jwks": [
+        {
+          "crv": "P-256",
+          "x": "RcbgW4edaAWuONJqdMrUFeZymdLFRyhWtc3eX9Fdej4",
+          "y": "Z7_6o65ACTfbXuKS0550BdO3EhUjHl1IMmsKCOpuaDE",
+          "kty": "EC",
+          "kid": "WpCyCIFv_d91wcFWwS86BQKAKK9lYaHecrMf13IX7z0",
           "use": "sig",
           "alg": "ES256"
         }
       ]
     },
     "orders-api": {
-      "name": "Orders service (resource server: may introspect)",
+      "name": "Orders service: a resource server, so it may introspect",
       "kind": "service",
       "allowed_scopes": [
-        "orders.read",
-        "orders.write"
+        "inventory.read"
       ],
-      "max_delegation_depth": 0,
+      "max_delegation_depth": 2,
+      "serves_audiences": [
+        "https://api.example.com/orders"
+      ],
+      "may_introspect": true,
       "active": true,
       "jwks": [
         {
-          "kty": "EC",
           "crv": "P-256",
-          "x": "REPLACE_WITH_BASE64URL_X_COORDINATE",
-          "y": "REPLACE_WITH_BASE64URL_Y_COORDINATE",
-          "kid": "REPLACE_WITH_RFC7638_THUMBPRINT",
+          "x": "vk_0KT7ES6oblZTtRWolPoMGvjb4_jyQkN7N_0TjR-8",
+          "y": "PYLXHyQSIqpFILqP8SOF4mYhr5PyqyKBuIi_bNZtmSs",
+          "kty": "EC",
+          "kid": "UkdpCroU9kH4jtKTKqdqB5MMl-3Tl-fLuwzxkpJ66AM",
           "use": "sig",
           "alg": "ES256"
         }
-      ],
-      "may_introspect": true
+      ]
     },
     "decommissioned-bot": {
       "name": "Retired bot, kept to show deactivation",
@@ -61,11 +92,11 @@
       "active": false,
       "jwks": [
         {
-          "kty": "EC",
           "crv": "P-256",
-          "x": "REPLACE_WITH_BASE64URL_X_COORDINATE",
-          "y": "REPLACE_WITH_BASE64URL_Y_COORDINATE",
-          "kid": "REPLACE_WITH_RFC7638_THUMBPRINT",
+          "x": "XfRd_MMSxoT4X_ELl-6-rf2uN6VSLHZDaX-JJ2J3YLo",
+          "y": "NOsmlqUxzJPRHRuqIebpBHXKxa55RGXMa2el-sEZGXU",
+          "kty": "EC",
+          "kid": "6bEeDxCjH0Q7AKy5AoWCMCD8tAj3Z1DCo91pkcd4wGY",
           "use": "sig",
           "alg": "ES256"
         }

@@ -1,4 +1,4 @@
-"""A genuine three-hop chain, built once and reused.
+"""A genuine chain of three parties (two hops), built once and reused.
 
 Several test modules need the same starting point: a real server, three clients
 with their own keys, a chain agent -> frontend -> backend, and the evidence

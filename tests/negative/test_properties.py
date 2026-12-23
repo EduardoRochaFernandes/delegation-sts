@@ -26,7 +26,7 @@ from hypothesis import strategies as st
 from sts.config import TOKEN_EXCHANGE_GRANT
 from sts.delegation import link_hash
 from sts.metadata import ACCESS_TOKEN_TYPE
-from verifier.verify_chain import _link_hash, verify_bundle
+from verifier.verify_chain import INTERNAL_ERROR, _link_hash, verify_bundle
 
 from ..chains import build_chain  # noqa: TID252
 from ..conftest import SECOND_RESOURCE  # noqa: TID252
@@ -50,7 +50,14 @@ B64URL = string.ascii_letters + string.digits + "-_"
 
 
 def _verify(bundle):
-    return verify_bundle(bundle, trusted_keys=KEYS, expected_issuer=ISSUER)
+    result = verify_bundle(bundle, trusted_keys=KEYS, expected_issuer=ISSUER)
+    # The verifier has a net that turns an unexpected exception into a failure.
+    # That keeps an auditor from reading a crash as a pass, and it would also
+    # let every rule below pass on a verifier that crashed on everything - so a
+    # check that raised is a failed test here.
+    crashed = [f for f in result.failures if f.startswith(INTERNAL_ERROR)]
+    assert not crashed, crashed
+    return result
 
 
 def _b64(data: bytes) -> str:

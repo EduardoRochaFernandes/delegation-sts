@@ -81,7 +81,9 @@ def test_rsa_clients_against_an_elliptic_curve_server_also_verify() -> None:
     """The two choices are independent; a mixed deployment has to work too."""
     mixed = build_chain(client_alg="RS256", server_alg="ES256")
 
-    result = verify_bundle(mixed["bundle"], trusted_keys=mixed["keys"])
+    result = verify_bundle(
+        mixed["bundle"], trusted_keys=mixed["keys"], expected_issuer="http://localhost:8000"
+    )
 
     assert result.ok, result.failures
     assert pyjwt.get_unverified_header(mixed["tokens"][2])["alg"] == "ES256"

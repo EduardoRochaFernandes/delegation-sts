@@ -16,3 +16,6 @@ keys/
 build/
 dist/
 .hypothesis/
+
+# What `python -m demo.live prepare` writes when following the README
+demo-data/

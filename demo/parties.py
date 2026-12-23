@@ -57,7 +57,7 @@ class Party:
             {
                 "iss": self.client_id,
                 "sub": self.client_id,
-                "aud": settings.token_endpoint,
+                "aud": settings.issuer,
                 "jti": str(uuid.uuid4()),
                 "iat": int(now.timestamp()),
                 "exp": int((now + timedelta(seconds=60)).timestamp()),
@@ -78,7 +78,7 @@ class Party:
             {
                 "iss": self.client_id,
                 "sub": subject,
-                "aud": settings.token_endpoint,
+                "aud": settings.issuer,
                 "jti": str(uuid.uuid4()),
                 "iat": int(now.timestamp()),
                 "exp": int((now + timedelta(seconds=120)).timestamp()),
