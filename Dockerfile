@@ -13,7 +13,7 @@ WORKDIR /app
 COPY pyproject.toml README.md ./
 COPY sts ./sts
 COPY verifier ./verifier
-RUN pip install .
+RUN pip install ".[demo]"
 
 # Not installed as packages, only present: `python -m demo.live` runs from here.
 COPY demo ./demo

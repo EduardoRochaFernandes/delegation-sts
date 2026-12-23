@@ -23,6 +23,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# What `python -m demo.live` needs on top of the server: an HTTP client to play
+# the three parties with. The container image installs this and nothing more.
+demo = [
+    "httpx>=0.28",
+]
 dev = [
     "pytest>=8.3",
     # Bounds a hung test so a mutation run cannot stall the whole battery.
