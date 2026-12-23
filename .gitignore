@@ -10,3 +10,8 @@ __pycache__/
 keys/
 *.pem
 !docs/**/*.pem.example
+
+# Build metadata from `pip install -e .`
+*.egg-info/
+build/
+dist/

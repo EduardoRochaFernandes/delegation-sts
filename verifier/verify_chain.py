@@ -1,5 +1,6 @@
 """Offline verifier for a delegation chain.
 
+    python -m verifier.verify_chain bundle.json --registry clients.json [--issuer URL]
     python -m verifier.verify_chain bundle.json --keys trusted_keys.json [--issuer URL]
 
 Answers one question: **can every hop in this chain be shown to have been
@@ -13,8 +14,9 @@ their own key, compute the hashes and get a PASS with no token service involved
 at all. Review 0005 demonstrated exactly that, certifying `admin delete` for a
 client that never existed.
 
-So ``--keys`` is **required**. It is a JSON object mapping client id to a JWK
-Set, obtained however the auditor obtains such things — from the registry under
+So a trust anchor is **required**: either ``--registry``, the deployment's client
+registry file, or ``--keys``, a JSON object mapping client id to a JWK Set. Both
+are obtained however the auditor obtains such things — from the registry under
 change control, from each client directly, from a key transparency log. The
 bundle's own ``client_keys`` are never used to verify anything; they are compared
 against the trusted set and any difference is reported, which is itself a useful
@@ -458,17 +460,41 @@ def _render(result: Result, bundle: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def keys_from_registry(registry: Any) -> dict[str, Any]:
+    """Turn a client registry document into the trusted-keys shape.
+
+    The registry is the natural trust anchor: it is a file of public keys that a
+    deployment already keeps under change control. Reading it here means an
+    auditor needs nothing from the running server except the bundle itself.
+    """
+    clients = registry.get("clients") if isinstance(registry, dict) else None
+    if not isinstance(clients, dict):
+        raise ValueError("registry has no 'clients' object")
+    trusted: dict[str, Any] = {}
+    for client_id, entry in clients.items():
+        jwks = entry.get("jwks") if isinstance(entry, dict) else None
+        if isinstance(jwks, list) and jwks:
+            trusted[client_id] = {"keys": jwks}
+    return trusted
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="verify_chain", description="Verify a delegation chain offline."
     )
     parser.add_argument("bundle", type=Path, help="evidence bundle JSON")
-    parser.add_argument(
+    anchor = parser.add_mutually_exclusive_group(required=True)
+    anchor.add_argument(
         "--keys",
         type=Path,
-        required=True,
         help="TRUSTED client keys: {client_id: {keys: [jwk, ...]}}. Obtained out of band; "
         "the bundle's own keys are never used to verify.",
+    )
+    anchor.add_argument(
+        "--registry",
+        type=Path,
+        help="the client registry file (clients.json) as the trust anchor, taken from "
+        "wherever it is kept under change control - not from the server being audited.",
     )
     parser.add_argument("--issuer", help="issuer the bundle must claim")
     parser.add_argument("--as-of", help="ISO time the chain is being audited as of")
@@ -477,8 +503,11 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         bundle = json.loads(args.bundle.read_text(encoding="utf-8"))
-        trusted = json.loads(args.keys.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        if args.keys:
+            trusted = json.loads(args.keys.read_text(encoding="utf-8"))
+        else:
+            trusted = keys_from_registry(json.loads(args.registry.read_text(encoding="utf-8")))
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
         print(f"cannot read input: {exc}", file=sys.stderr)
         return 2
 

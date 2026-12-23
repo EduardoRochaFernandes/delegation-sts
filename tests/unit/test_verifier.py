@@ -496,3 +496,81 @@ def test_a_non_string_scope_in_a_grant_does_not_crash(chain, proving_settings) -
     result = verify_bundle(bundle, trusted_keys=chain["keys"])
 
     assert isinstance(result.ok, bool)
+
+
+# --- the command line, with the registry file as the trust anchor -------------
+
+
+def _registry_document(chain) -> dict:
+    return {
+        "clients": {
+            client_id: {"jwks": entry["keys"]} for client_id, entry in chain["keys"].items()
+        }
+    }
+
+
+def test_the_cli_accepts_the_registry_file_as_the_trust_anchor(chain, tmp_path, capsys) -> None:
+    from verifier.verify_chain import main
+
+    bundle = tmp_path / "bundle.json"
+    registry = tmp_path / "clients.json"
+    bundle.write_text(json.dumps(chain["bundle"]), encoding="utf-8")
+    registry.write_text(json.dumps(_registry_document(chain)), encoding="utf-8")
+
+    assert main([str(bundle), "--registry", str(registry)]) == 0
+    assert "PASS" in capsys.readouterr().out
+
+
+def test_the_cli_fails_a_tampered_bundle_with_exit_status_one(chain, tmp_path, capsys) -> None:
+    from verifier.verify_chain import main
+
+    tampered = copy.deepcopy(chain["bundle"])
+    tampered["hops"][0]["scope"] = ["read", "write"]
+    bundle = tmp_path / "bundle.json"
+    registry = tmp_path / "clients.json"
+    bundle.write_text(json.dumps(tampered), encoding="utf-8")
+    registry.write_text(json.dumps(_registry_document(chain)), encoding="utf-8")
+
+    assert main([str(bundle), "--registry", str(registry)]) == 1
+    assert "FAIL" in capsys.readouterr().out
+
+
+def test_the_cli_refuses_to_run_without_a_trust_anchor(chain, tmp_path, capsys) -> None:
+    """No default, no fallback to the bundle's own keys: that was review 0005."""
+    from verifier.verify_chain import main
+
+    bundle = tmp_path / "bundle.json"
+    bundle.write_text(json.dumps(chain["bundle"]), encoding="utf-8")
+
+    with pytest.raises(SystemExit) as exit_info:
+        main([str(bundle)])
+    assert exit_info.value.code == 2
+    capsys.readouterr()
+
+
+@pytest.mark.parametrize("document", ["not json", "[]", '{"clients": []}', "{}"])
+def test_the_cli_reports_an_unusable_registry_instead_of_crashing(
+    chain, tmp_path, capsys, document
+) -> None:
+    from verifier.verify_chain import main
+
+    bundle = tmp_path / "bundle.json"
+    registry = tmp_path / "clients.json"
+    bundle.write_text(json.dumps(chain["bundle"]), encoding="utf-8")
+    registry.write_text(document, encoding="utf-8")
+
+    assert main([str(bundle), "--registry", str(registry)]) == 2
+    assert "cannot read input" in capsys.readouterr().err
+
+
+def test_a_registry_without_the_chains_clients_does_not_verify(chain, tmp_path, capsys) -> None:
+    """An empty anchor must fail closed, not pass for want of anything to check."""
+    from verifier.verify_chain import main
+
+    bundle = tmp_path / "bundle.json"
+    registry = tmp_path / "clients.json"
+    bundle.write_text(json.dumps(chain["bundle"]), encoding="utf-8")
+    registry.write_text(json.dumps({"clients": {}}), encoding="utf-8")
+
+    assert main([str(bundle), "--registry", str(registry)]) == 1
+    capsys.readouterr()

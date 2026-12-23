@@ -24,7 +24,8 @@ from .clientauth import authenticate_client
 from .clients import Client, ClientRegistry
 from .config import TOKEN_EXCHANGE_GRANT, Settings
 from .delegation import AssertionStore
-from .errors import OAuthError, UnsupportedGrantType
+from .errors import InvalidRequest, OAuthError, UnsupportedGrantType
+from .evidence import build_bundle
 from .exchange import validate_exchange
 from .keystore import KeyStore
 from .metadata import ACCESS_TOKEN_TYPE, authorization_server_metadata
@@ -117,7 +118,7 @@ def create_app(
 
     app = FastAPI(
         title="Delegation STS",
-        version="0.2.0",
+        version="0.5.0",
         description="A Security Token Service for non-human identities.",
     )
     app.state.settings = settings
@@ -132,6 +133,7 @@ def create_app(
         "token_endpoint": settings.token_endpoint,
         "introspection_endpoint": settings.introspection_endpoint,
         "revocation_endpoint": settings.revocation_endpoint,
+        "evidence_endpoint": settings.evidence_endpoint,
     }
 
     def _authenticate(
@@ -388,17 +390,66 @@ def create_app(
 
         return Response(status_code=200, headers={"Cache-Control": "no-store"})
 
+    @app.post("/evidence")
+    def evidence(
+        token: Annotated[str | None, Form()] = None,
+        client_assertion: Annotated[str | None, Form()] = None,
+        client_assertion_type: Annotated[str | None, Form()] = None,
+        client_id: Annotated[str | None, Form()] = None,
+    ) -> JSONResponse:
+        """Export the evidence bundle for the chain behind a token.
+
+        The bundle holds the token records along the chain, the signed delegation
+        assertion for each hop, and the public keys involved. It holds **no
+        access tokens**. Hand it to ``verifier/verify_chain.py`` together with
+        keys obtained somewhere other than this server.
+
+        Authorisation is the introspection rule: the client the token was issued
+        to, or one flagged ``may_introspect``. Everyone else gets the same answer
+        as for a token that does not exist, so the endpoint cannot be used to
+        discover whose chain a token belongs to.
+
+        Available for as long as the token record is retained. Records live in
+        process memory and are dropped once expired and under capacity pressure,
+        so an auditor who needs a bundle later should export it while the chain
+        is live. That is the same missing persistence as the signing keys, and
+        is recorded in docs/threat-model.md.
+        """
+        caller = _authenticate(client_assertion, client_assertion_type, client_id)
+
+        record = lookup_token(token or "", settings=settings, keystore=keystore, store=token_store)
+        if record is None or not (record.client_id == caller.client_id or caller.may_introspect):
+            if record is not None:
+                audit.info("evidence_denied caller=%s owner=%s", caller.client_id, record.client_id)
+            raise InvalidRequest("token is not valid", reason_code="evidence_not_available")
+
+        bundle = build_bundle(
+            record.jti,
+            store=token_store,
+            assertion_store=assertion_store,
+            registry=registry,
+            settings=settings,
+        )
+        audit.info(
+            "evidence_exported caller=%s jti=%s hops=%d",
+            caller.client_id,
+            record.jti,
+            len(bundle["hops"]),
+        )
+        return JSONResponse(bundle, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
+
     @app.get("/healthz")
     def healthz(response: Response) -> dict[str, str | int]:
         response.headers["Cache-Control"] = "no-store"
         now = datetime.now(UTC)
-        token_store.purge(now)
+        # Read-only on purpose: a health probe that purged the token store would
+        # let anyone who can reach it destroy audit evidence.
         return {
             "status": "ok",
             "active_kid": keystore.active().kid,
             "published_keys": len(keystore.published(now)),
             "registered_clients": len(registry),
-            "live_tokens": len(token_store),
+            "live_tokens": token_store.live_count(now),
             "recorded_hops": len(assertion_store),
         }
 

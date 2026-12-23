@@ -113,6 +113,12 @@ class TokenStore:
         with self._lock:
             return self._per_client.get(client_id, 0)
 
+    def live_count(self, now: datetime | None = None) -> int:
+        """How many recorded tokens are unexpired and unrevoked. Read-only."""
+        now = now or datetime.now(UTC)
+        with self._lock:
+            return sum(1 for record_ in self._tokens.values() if record_.is_active_at(now))
+
     def _purge_locked(self, now: datetime) -> int:
         stale = [jti for jti, rec in self._tokens.items() if rec.expires_at <= now]
         for jti in stale:

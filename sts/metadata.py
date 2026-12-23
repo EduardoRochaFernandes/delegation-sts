@@ -40,6 +40,9 @@ _AUTHENTICATED_ENDPOINTS: Mapping[str, str] = {
     "token_endpoint": "token_endpoint",
     "introspection_endpoint": "introspection_endpoint",
     "revocation_endpoint": "revocation_endpoint",
+    # Not an RFC 8414 member: this server's own endpoint for exporting the
+    # evidence bundle behind a token. Advertised so a client can discover it.
+    "evidence_endpoint": "evidence_endpoint",
 }
 
 #: The only client authentication method this STS will ever offer. Shared

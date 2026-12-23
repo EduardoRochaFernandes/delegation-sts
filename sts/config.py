@@ -156,6 +156,7 @@ class Settings(BaseSettings):
         start to be confused for one another.
         """
         reserved = {
+            self.evidence_endpoint,
             self.issuer,
             self.token_endpoint,
             self.introspection_endpoint,
@@ -209,3 +210,7 @@ class Settings(BaseSettings):
     @property
     def revocation_endpoint(self) -> str:
         return f"{self.issuer}/revoke"
+
+    @property
+    def evidence_endpoint(self) -> str:
+        return f"{self.issuer}/evidence"

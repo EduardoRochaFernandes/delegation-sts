@@ -58,6 +58,7 @@ class Mutation:
 VERIFIER = "verifier/verify_chain.py"
 DELEGATION = "sts/delegation.py"
 EXCHANGE = "sts/exchange.py"
+APP = "sts/app.py"
 
 MUTATIONS: dict[str, list[Mutation]] = {
     "verifier": [
@@ -346,6 +347,28 @@ MUTATIONS: dict[str, list[Mutation]] = {
             "    elif False:",
         ),
     ],
+    "evidence": [
+        Mutation(
+            "export-ownership-check",
+            APP,
+            "        if record is None or not (record.client_id == caller.client_id"
+            " or caller.may_introspect):",
+            "        if record is None:",
+        ),
+        Mutation(
+            "export-introspection-flag",
+            APP,
+            "        if record is None or not (record.client_id == caller.client_id"
+            " or caller.may_introspect):",
+            "        if record is None or not (record.client_id == caller.client_id):",
+        ),
+        Mutation(
+            "health-probe-is-read-only",
+            APP,
+            '            "live_tokens": token_store.live_count(now),',
+            '            "live_tokens": token_store.purge(now) * 0 + len(token_store),',
+        ),
+    ],
 }
 
 TEST_PATHS: dict[str, list[str]] = {
@@ -356,6 +379,10 @@ TEST_PATHS: dict[str, list[str]] = {
         "tests/unit/test_exchange.py",
         "tests/negative/test_exchange_attacks.py",
         "tests/negative/test_exchange_guards.py",
+    ],
+    "evidence": [
+        "tests/negative/test_evidence_export.py",
+        "tests/unit/test_issuance.py",
     ],
 }
 
