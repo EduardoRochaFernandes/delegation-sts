@@ -92,6 +92,26 @@ def _build_key_set(client_id: str, raw_keys: Any) -> KeySet:
             )
         if not jwk.get("kid"):
             raise ClientRegistryError(f"{client_id}: each JWK must carry a 'kid'")
+        # Only what the server can verify with: ES256 means P-256, RS256 means
+        # RSA. Another curve or key type would load and then never match an
+        # accepted algorithm, which reads as a working client that is not one.
+        kty = jwk.get("kty")
+        if kty == "EC":
+            if jwk.get("crv") != "P-256":
+                raise ClientRegistryError(
+                    f"{client_id}: EC key {jwk['kid']!r} uses curve {jwk.get('crv')!r}; "
+                    "only P-256 (ES256) is supported"
+                )
+        elif kty != "RSA":
+            raise ClientRegistryError(
+                f"{client_id}: key {jwk['kid']!r} has type {kty!r}; only EC P-256 and RSA "
+                "keys are supported"
+            )
+        if jwk.get("use", "sig") != "sig":
+            raise ClientRegistryError(
+                f"{client_id}: key {jwk['kid']!r} is marked use={jwk.get('use')!r}; a client "
+                "key here is a signature key"
+            )
         alg = jwk.get("alg")
         if alg is not None and alg not in SUPPORTED_SIGNING_ALGS:
             raise ClientRegistryError(
@@ -260,9 +280,20 @@ class ClientRegistry:
 
     def __init__(self, clients: Iterable[Client]) -> None:
         self._clients: dict[str, Client] = {}
+        owners: dict[str, str] = {}
         for client in clients:
             if client.client_id in self._clients:
                 raise ClientRegistryError(f"duplicate client_id {client.client_id!r}")
+            # A key identifies one client. Two clients sharing one could each
+            # sign as the other, and a chain could no longer say who delegated.
+            for key in client.jwks.keys:
+                fingerprint = key.thumbprint()
+                other = owners.setdefault(fingerprint, client.client_id)
+                if other != client.client_id:
+                    raise ClientRegistryError(
+                        f"{client.client_id} and {other} are registered with the same key "
+                        f"({key.kid!r}); each client needs its own"
+                    )
             self._clients[client.client_id] = client
 
     def __len__(self) -> int:

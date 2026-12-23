@@ -13,9 +13,8 @@ import base64
 import json
 import sys
 import tempfile
+import warnings
 from pathlib import Path
-
-from fastapi.testclient import TestClient
 
 from demo.parties import R1, R2, R3, Party, claims_of
 from sts.app import create_app
@@ -30,6 +29,12 @@ from verifier.verify_chain import verify_bundle
 
 
 def main() -> int:
+    # The in-process test client announces a deprecation of its own HTTP backend
+    # when imported; at the top of a demo that is noise about something else.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        from fastapi.testclient import TestClient
+
     settings = Settings(issuer="http://localhost:8000", resource_audiences=(R1, R2, R3))
     agent, frontend, backend = Party("agent"), Party("frontend"), Party("backend")
     registry = ClientRegistry.from_mapping(

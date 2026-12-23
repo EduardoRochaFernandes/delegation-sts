@@ -81,6 +81,30 @@ MUTATIONS: dict[str, list[Mutation]] = {
             "bundle's issuer string, so that check refuses it. Kept for the clearer message.",
         ),
         Mutation(
+            "root-subject-is-its-own-client",
+            VERIFIER,
+            '    if root.get("subject") != root.get("client_id"):',
+            "    if False:",
+        ),
+        Mutation(
+            "a-bundle-needs-a-delegation",
+            VERIFIER,
+            "    if len(hops) == 1:",
+            "    if False:",
+        ),
+        Mutation(
+            "version-is-the-integer-one",
+            VERIFIER,
+            "    if type(version) is not int or version != 1:",
+            "    if version != 1:",
+        ),
+        Mutation(
+            "hop-not-before",
+            VERIFIER,
+            "                if issued.timestamp() < nbf - skew:",
+            "                if False:",
+        ),
+        Mutation(
             "records-have-identifiers",
             VERIFIER,
             "            if not _is_identifier(hop.get(name)):",
@@ -367,6 +391,12 @@ MUTATIONS: dict[str, list[Mutation]] = {
             "    if False:",
         ),
         Mutation(
+            "dlg-not-before",
+            DELEGATION,
+            '    if "nbf" in verified and _numeric(verified, "nbf") > now + skew:',
+            "    if False:",
+        ),
+        Mutation(
             "audience-is-the-issuer-alone",
             "sts/clientauth.py",
             "    return isinstance(audience, list) and audience == [issuer]",
@@ -444,6 +474,12 @@ MUTATIONS: dict[str, list[Mutation]] = {
             "            or not presented.is_active_at(now)",
         ),
         Mutation(
+            "nothing-left-to-delegate",
+            EXCHANGE,
+            "    if not ceiling:",
+            "    if False:",
+        ),
+        Mutation(
             "proof-required",
             EXCHANGE,
             "    if settings.require_delegation_assertions:",
@@ -484,10 +520,16 @@ MUTATIONS: dict[str, list[Mutation]] = {
             "                    if r.expires_at <= now",
         ),
         Mutation(
-            "room-reserved-before-assertion-spent",
-            EXCHANGE,
-            "            assertion_store.reserve(now)",
-            "            pass",
+            "failed-issue-gives-the-assertion-back",
+            APP,
+            "                release_delegation_assertion(request.assertion, jti_cache=jti_cache)",
+            "                pass",
+        ),
+        Mutation(
+            "failed-issue-keeps-no-evidence",
+            APP,
+            "                    assertion_store.discard(request.chain_hash)",
+            "                    pass",
         ),
         Mutation(
             "entitlement-before-actor-token",
@@ -531,6 +573,7 @@ TEST_PATHS: dict[str, list[str]] = {
     "delegation": [
         "tests/negative/test_hop_proof.py",
         "tests/negative/test_client_auth_attacks.py",
+        "tests/negative/test_server_hardening.py",
         "tests/unit/test_verifier.py",
     ],
     "exchange": [
@@ -538,6 +581,7 @@ TEST_PATHS: dict[str, list[str]] = {
         "tests/unit/test_exchange.py",
         "tests/negative/test_exchange_attacks.py",
         "tests/negative/test_exchange_guards.py",
+        "tests/negative/test_server_hardening.py",
     ],
     "evidence": [
         "tests/negative/test_evidence_export.py",

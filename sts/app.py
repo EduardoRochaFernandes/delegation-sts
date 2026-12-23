@@ -22,13 +22,17 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, Form, Request, Response
+from fastapi.exception_handlers import http_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from . import __version__
 from .clientauth import authenticate_client
 from .clients import Client, ClientRegistry
 from .config import TOKEN_EXCHANGE_GRANT, Settings
-from .delegation import AssertionStore
+from .delegation import AssertionStore, release_delegation_assertion
 from .errors import InvalidRequest, OAuthError, TemporarilyUnavailable, UnsupportedGrantType
 from .evidence import build_bundle
 from .exchange import validate_exchange
@@ -99,6 +103,80 @@ def configure_logging(level: str = "INFO") -> None:
     logger.setLevel(level.upper())
 
 
+#: Largest request body read. A request here is a handful of short parameters and
+#: at most three JWTs of a few kilobytes each.
+MAX_BODY_BYTES = 64 * 1024
+
+_FORM = b"application/x-www-form-urlencoded"
+_TOO_LARGE = "sts.body_too_large"
+
+
+def _log_refusal(exc: OAuthError, path: str, client: str | None, authenticated: bool) -> None:
+    audit.info(
+        "request_refused error=%s reason=%s client=%s authenticated=%s path=%s",
+        exc.error,
+        exc.reason_code,
+        repr(client[:64]) if client else "-",
+        "yes" if authenticated else "no",
+        path,
+    )
+
+
+class _RequestGuard:
+    """Refuses a POST that is not a small urlencoded form, before parsing it.
+
+    RFC 6749 only ever asks for ``application/x-www-form-urlencoded``. Without
+    this the framework would happily spool a multipart upload of any size to
+    disk for a caller who had not authenticated, and answer malformed bodies
+    with its own error format instead of an OAuth one.
+    """
+
+    def __init__(self, app: ASGIApp, max_body_bytes: int = MAX_BODY_BYTES) -> None:
+        self.app = app
+        self.max_body_bytes = max_body_bytes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope["method"] != "POST":
+            await self.app(scope, receive, send)
+            return
+
+        headers = dict(scope["headers"])
+        content_type = headers.get(b"content-type", b"").split(b";")[0].strip().lower()
+        declared = headers.get(b"content-length")
+        has_body = b"transfer-encoding" in headers or declared not in (None, b"0")
+
+        refusal: InvalidRequest | None = None
+        if has_body and content_type != _FORM:
+            refusal = InvalidRequest(
+                "the request body must be application/x-www-form-urlencoded",
+                reason_code="content_type_unsupported",
+            )
+        elif declared is not None and (
+            not declared.isdigit() or int(declared) > self.max_body_bytes
+        ):
+            refusal = InvalidRequest("the request body is too large", reason_code="body_too_large")
+        if refusal is not None:
+            _log_refusal(refusal, scope["path"], None, authenticated=False)
+            await refusal.to_response()(scope, receive, send)
+            return
+
+        received = 0
+
+        async def limited() -> Message:
+            # A body sent without a length is cut off at the limit and the
+            # request marked, so the refusal still comes out OAuth-shaped.
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > self.max_body_bytes:
+                    scope[_TOO_LARGE] = True
+                    return {"type": "http.request", "body": b"", "more_body": False}
+            return message
+
+        await self.app(scope, limited, send)
+
+
 async def _reject_repeated_parameters(request: Request) -> None:
     """RFC 6749 s3.2: request parameters MUST NOT be included more than once.
 
@@ -106,6 +184,8 @@ async def _reject_repeated_parameters(request: Request) -> None:
     request could disagree about which resource or token it named.
     """
     form = await request.form()
+    if request.scope.get(_TOO_LARGE):
+        raise InvalidRequest("the request body is too large", reason_code="body_too_large")
     keys = [key for key, _ in form.multi_items()]
     repeated = sorted({key for key in keys if keys.count(key) > 1})
     if repeated:
@@ -212,16 +292,31 @@ def create_app(
         # reason lives. `client` is the authenticated caller when there is one,
         # otherwise whatever identity the request claimed, which proves nothing.
         authenticated = getattr(request.state, "client_id", None)
-        claimed = exc.claimed_client_id
-        audit.info(
-            "request_refused error=%s reason=%s client=%s authenticated=%s path=%s",
-            exc.error,
-            exc.reason_code,
-            repr((authenticated or claimed or "")[:64]) if (authenticated or claimed) else "-",
-            "yes" if authenticated else "no",
+        _log_refusal(
+            exc,
             request.url.path,
+            authenticated or exc.claimed_client_id,
+            authenticated=bool(authenticated),
         )
         return exc.to_response()
+
+    # Anything the framework itself rejects is answered in the same shape, and
+    # logged, instead of with a validation dump that describes its internals.
+    @app.exception_handler(RequestValidationError)
+    async def _validation_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+        return await _oauth_error_handler(
+            request, InvalidRequest("the request is malformed", reason_code="request_malformed")
+        )
+
+    @app.exception_handler(StarletteHTTPException)
+    async def _http_error_handler(request: Request, exc: StarletteHTTPException) -> Response:
+        if exc.status_code == 400:
+            return await _oauth_error_handler(
+                request, InvalidRequest("the request is malformed", reason_code="request_malformed")
+            )
+        return await http_exception_handler(request, exc)
+
+    app.add_middleware(_RequestGuard)
 
     @app.get(METADATA_PATH)
     def metadata() -> JSONResponse:
@@ -352,35 +447,46 @@ def create_app(
             jti_cache=jti_cache,
             assertion_store=assertion_store,
         )
-        if request.assertion is not None and request.chain_hash is not None:
-            # Appended only once the hop has verified, so the store holds
-            # evidence rather than attempts.
-            try:
-                assertion_store.record(
-                    request.chain_hash,
-                    request.assertion,
-                    # The exchanged token never outlives its subject, so this is
-                    # the latest moment any token built on this hop can be live.
-                    retain_until=request.subject.expires_at,
-                    now=now,
-                )
-            except ReplayCacheFull as exc:
-                # Full of evidence that is still live. A capacity limit, so 503
-                # like the other stores - it used to escape as a bare 500.
-                raise TemporarilyUnavailable("assertion_store_full") from exc
-        access_token, record = issue_exchanged_token(
-            settings=settings,
-            keystore=keystore,
-            store=token_store,
-            subject=request.subject,
-            actor_client_id=request.actor.client_id,
-            act_chain=request.act_chain,
-            scope=request.scope,
-            audience=request.audience,
-            chain_hash=request.chain_hash,
-            depth_limit=request.depth_limit,
-            now=now,
-        )
+        # From here the delegator's single-use assertion has been spent. If the
+        # token cannot be issued after all - a store or a quota is full - the
+        # request is answered 503 "retry", so everything is put back: the
+        # assertion is usable again and no evidence is kept of a hop that did not
+        # happen. Without this a 503 burned the signature it told the client to
+        # retry with.
+        recorded_here = False
+        try:
+            if request.assertion is not None and request.chain_hash is not None:
+                try:
+                    recorded_here = assertion_store.record(
+                        request.chain_hash,
+                        request.assertion,
+                        # The exchanged token never outlives its subject, so this
+                        # is the latest moment any token built on this hop can be
+                        # live.
+                        retain_until=request.subject.expires_at,
+                        now=now,
+                    )
+                except ReplayCacheFull as exc:
+                    raise TemporarilyUnavailable("assertion_store_full") from exc
+            access_token, record = issue_exchanged_token(
+                settings=settings,
+                keystore=keystore,
+                store=token_store,
+                subject=request.subject,
+                actor_client_id=request.actor.client_id,
+                act_chain=request.act_chain,
+                scope=request.scope,
+                audience=request.audience,
+                chain_hash=request.chain_hash,
+                depth_limit=request.depth_limit,
+                now=now,
+            )
+        except OAuthError:
+            if request.assertion is not None:
+                release_delegation_assertion(request.assertion, jti_cache=jti_cache)
+                if recorded_here and request.chain_hash is not None:
+                    assertion_store.discard(request.chain_hash)
+            raise
         audit.info(
             "token_exchanged actor=%s subject=%s jti=%s from_jti=%s depth=%d aud=%s scope=%s",
             record.client_id,
@@ -560,14 +666,27 @@ def _default_app() -> FastAPI:
     return create_app(settings)
 
 
-app = _default_app()
+def __getattr__(name: str) -> FastAPI:
+    """``sts.app:app`` for ``uvicorn``, built on first use and not on import.
+
+    Building it at import time meant that merely importing this module read the
+    environment, created signing keys and logged a start-up line: a stray
+    ``STS_*`` variable could break a test run that never touched the default app.
+    """
+    if name == "app":
+        built = _default_app()
+        globals()["app"] = built
+        return built
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 __all__ = [
     "CLIENT_CREDENTIALS_GRANT",
+    "MAX_BODY_BYTES",
     "METADATA_PATH",
     "SUPPORTED_GRANT_TYPES",
     "TOKEN_EXCHANGE_GRANT",
-    "app",
+    "app",  # noqa: F822 - provided lazily by __getattr__ above
+    "configure_logging",
     "create_app",
 ]

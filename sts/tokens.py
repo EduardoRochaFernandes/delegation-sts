@@ -42,8 +42,9 @@ ACCESS_TOKEN_TYP = "at+jwt"  # noqa: S105
 DEFAULT_MAX_TOKENS = 50_000
 DEFAULT_MAX_TOKENS_PER_CLIENT = 2_000
 
-#: RFC 6749 §3.3: a scope token is one or more visible ASCII characters, except
-#: double quote and backslash.
+#: RFC 6749 §3.3 allows visible ASCII except double quote and backslash. Those
+#: two are refused here; the registry also refuses whitespace and unprintable
+#: characters, but does not restrict a scope to ASCII.
 _FORBIDDEN_SCOPE_CHARS = frozenset('"\\')
 
 

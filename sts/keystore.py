@@ -27,7 +27,8 @@ Security note
 -------------
 Private key material lives in process memory only and never leaves this module:
 ``KeyRecord`` snapshots carry a **public-only** key object, and only
-``signing_key()`` returns private material. There is deliberately no persistence.
+``signing_key()`` and ``signing_material()`` return private material. There is
+deliberately no persistence.
 See ``docs/threat-model.md`` for what that costs, including the fact that running
 more than one worker process gives each worker a different key.
 """
@@ -284,7 +285,10 @@ class KeyStore:
     def _publish_next_locked(self, now: datetime | None = None) -> _Entry:
         if any(e.status is KeyStatus.PENDING for e in self._entries.values()):
             raise KeyStoreError("a pending key already exists; promote or retire it first")
-        return self._new_entry_locked(KeyStatus.PENDING, now)
+        entry = self._new_entry_locked(KeyStatus.PENDING, now)
+        # The published set grows here too, so the cap is applied here too.
+        self._enforce_cap_locked()
+        return entry
 
     def promote_next(self, now: datetime | None = None) -> KeyRecord:
         """Promote the PENDING key to ACTIVE and demote the current ACTIVE key."""

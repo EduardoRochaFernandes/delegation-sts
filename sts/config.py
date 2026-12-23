@@ -156,8 +156,8 @@ class Settings(BaseSettings):
     def _validate_audiences(self) -> None:
         """A resource audience must name a *resource*, not this server.
 
-        The client-assertion check accepts the issuer and the token endpoint as
-        valid ``aud`` values. If either were also a token audience, an access
+        A client assertion's ``aud`` is the issuer identifier. If the issuer, or
+        one of this server's own endpoints, were also a token audience, an access
         token and a client assertion would share an audience and the two could
         start to be confused for one another.
         """
@@ -201,6 +201,20 @@ class Settings(BaseSettings):
                 "key_rotation_interval_seconds must be longer than key_staging_seconds "
                 f"({self.key_staging_seconds}), or a new key would be due before the "
                 "previous one had finished staging"
+            )
+        if (
+            0
+            < self.key_rotation_interval_seconds * 2
+            < (self.access_token_ttl_seconds + self.clock_skew_seconds)
+        ):
+            # The JWKS holds at most four keys: the active one, the next, and two
+            # on their way out. Rotating faster than this pushes a key out while
+            # tokens it signed are still valid.
+            raise ValueError(
+                "key_rotation_interval_seconds must be at least half of "
+                "access_token_ttl_seconds + clock_skew_seconds "
+                f"({(self.access_token_ttl_seconds + self.clock_skew_seconds + 1) // 2}), or a "
+                "key would leave the JWKS while tokens it signed could still be presented"
             )
         if self.log_level.upper() not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
             raise ValueError(f"log_level {self.log_level!r} is not a logging level")

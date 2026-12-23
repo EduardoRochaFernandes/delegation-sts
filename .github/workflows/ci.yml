@@ -35,16 +35,16 @@ jobs:
         run: python -m ruff check .
 
       - name: Unit tests
-        run: python -m pytest tests/unit -q
+        run: python -m pytest tests/unit
 
       - name: Negative tests
-        run: python -m pytest tests/negative -q
+        run: python -m pytest tests/negative
 
       - name: Interop tests
-        run: python -m pytest tests/interop -q
+        run: python -m pytest tests/interop
 
       - name: Full suite
-        run: python -m pytest -q
+        run: python -m pytest
 
       # The demos are deliverables. A demo that has rotted is worse than none:
       # it fails in front of the person it was meant to convince. Each exits 0
@@ -96,7 +96,7 @@ jobs:
           STS_KEYCLOAK_URL: http://127.0.0.1:8089
           STS_KEYCLOAK_ADMIN: labadmin
         run: |
-          python -m pytest tests/differential -q -rs | tee differential.txt
+          python -m pytest tests/differential -rs | tee differential.txt
           test "${PIPESTATUS[0]}" -eq 0
           # A skipped comparison is not a passed one.
           if grep -q "skipped" differential.txt; then

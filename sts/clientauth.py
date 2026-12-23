@@ -49,9 +49,11 @@ MAX_ASSERTION_LIFETIME = timedelta(seconds=300)
 #: Guards against a pathological assertion being parsed at all.
 MAX_ASSERTION_BYTES = 8192
 
-#: ``typ`` values accepted in the header. Absent is permitted: RFC 7523 does not
-#: require it. Anything else -- notably ``at+jwt`` -- is refused.
-ACCEPTED_TYP: frozenset[str] = frozenset({"jwt"})
+#: ``typ`` values accepted in the header. RFC 10070 s4 says a client assertion
+#: SHOULD be explicitly typed ``client-authentication+jwt`` and that rejecting an
+#: untyped one is NOT RECOMMENDED, so both are accepted, with the generic ``JWT``.
+#: Anything else -- notably ``at+jwt`` and ``dlg+jwt`` -- is refused.
+ACCEPTED_TYP: frozenset[str] = frozenset({"jwt", "client-authentication+jwt"})
 
 _REQUIRED_CLAIMS = ("iss", "sub", "aud", "jti", "exp")
 

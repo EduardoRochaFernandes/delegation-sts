@@ -35,7 +35,8 @@ configured not to require one.
 
 **Order of checks.** Everything that can be decided without the delegator's
 signature is decided first, and the assertion is marked as used last, so a
-request refused for an unrelated reason does not spend it.
+request refused for an unrelated reason does not spend it. If the token then
+cannot be issued, the caller in ``sts/app.py`` gives the assertion back.
 """
 
 from __future__ import annotations
@@ -60,11 +61,10 @@ from .errors import (
     InvalidTarget,
     OAuthError,
     ServerError,
-    TemporarilyUnavailable,
 )
 from .keystore import KeyStore
 from .metadata import ACCESS_TOKEN_TYPE, JWT_TOKEN_TYPE
-from .replay import JtiCache, ReplayCacheFull
+from .replay import JtiCache
 from .tokens import IssuedToken, TokenStore, lookup_token
 
 #: Types this server accepts as a ``subject_token`` or ``actor_token``.
@@ -181,6 +181,11 @@ def _narrow_scope(
     ceiling = subject.scope & actor.allowed_scopes
     if assertion is not None:
         ceiling &= assertion.scope
+    if not ceiling:
+        # Nothing survives all three ceilings: the delegator granted nothing this
+        # client may hold on this token. Issuing a token with no scope would
+        # extend the chain while authorising nothing, so it is refused.
+        raise InvalidScope("no scope is left to delegate once every limit is applied")
     if requested is None:
         return ceiling
     if not requested.strip():
@@ -374,11 +379,7 @@ def validate_exchange(
 
     # Last: everything about the request is acceptable, so now the assertion is
     # spent. A replay is refused here.
-    if assertion is not None and jti_cache is not None and assertion_store is not None:
-        try:
-            assertion_store.reserve(now)
-        except ReplayCacheFull as exc:
-            raise TemporarilyUnavailable("assertion_store_full") from exc
+    if assertion is not None and jti_cache is not None:
         consume_delegation_assertion(assertion, jti_cache=jti_cache, settings=settings, now=now)
 
     return ExchangeRequest(

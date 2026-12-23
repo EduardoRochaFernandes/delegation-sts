@@ -163,6 +163,18 @@ class JtiCache:
             self._per_client[client_id] = self._per_client.get(client_id, 0) + 1
             return True
 
+    def release(self, client_id: str, jti: str) -> None:
+        """Forget a ``jti`` that was claimed for a request which then did not
+        happen. Only for undoing the server's own claim when it could not finish;
+        never reachable from anything a client chooses."""
+        with self._lock:
+            if self._seen.pop((client_id, jti), None) is not None:
+                remaining = self._per_client.get(client_id, 1) - 1
+                if remaining > 0:
+                    self._per_client[client_id] = remaining
+                else:
+                    self._per_client.pop(client_id, None)
+
 
 def _require_aware(value: datetime | None, label: str = "now") -> datetime:
     if value is None:

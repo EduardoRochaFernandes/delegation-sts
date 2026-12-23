@@ -264,7 +264,8 @@ def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
     scope_limits: dict[str, set[str]],
 ) -> None:
     version = bundle.get("version") if isinstance(bundle, dict) else None
-    if version != 1:
+    # `True == 1` and `1.0 == 1` in Python; a version is the integer 1.
+    if type(version) is not int or version != 1:
         result.fail(f"unsupported bundle version {version!r}")
         raise _Stop
     if not isinstance(trusted_keys, dict) or not trusted_keys:
@@ -346,6 +347,25 @@ def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
         raise _Stop
     if root.get("act"):
         result.fail(f"root token {root.get('jti')} names an actor, but nothing was delegated yet")
+        raise _Stop
+    # A root token is one a client obtained for itself, so its subject is that
+    # client. The first hop must be signed by whoever holds the root token, and
+    # that comes from this unsigned record: without this check, any client could
+    # be shown "delegating" a token it was never given, for a subject who never
+    # signed anything.
+    if root.get("subject") != root.get("client_id"):
+        result.fail(
+            f"root token {root.get('jti')} is recorded as issued to {root.get('client_id')!r} "
+            f"for subject {root.get('subject')!r}; a root token's subject is its own client"
+        )
+        raise _Stop
+    if len(hops) == 1:
+        # Nothing was delegated, so nothing is signed and nothing can be checked.
+        # This used to print PASS, "every hop is signed", over zero signatures.
+        result.fail(
+            "the bundle describes a token that was never delegated: there is no hop, no "
+            "signature, and so nothing here to verify"
+        )
         raise _Stop
 
     # The times on the records are the server's word; no delegator signed them.
@@ -524,6 +544,16 @@ def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
                     f"{issued.isoformat()} (valid {int(iat)}..{int(exp)}, tolerance {skew}s)",
                     "not valid at that time",
                 )
+            # `nbf`, when the delegator set one, is part of what they signed.
+            nbf = claims.get("nbf")
+            if nbf is not None:
+                if not _is_time(nbf):
+                    raise _HopFail("assertion nbf is not a finite number", "bad times")
+                if issued.timestamp() < nbf - skew:
+                    raise _HopFail(
+                        f"assertion was used at {issued.isoformat()}, before its nbf",
+                        "not valid at that time",
+                    )
             # Nothing in the chain can be dated after the moment the auditor
             # knows the newest token was in use.
             if as_of is not None and iat - skew > as_of.timestamp():
@@ -745,6 +775,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     limits: dict[str, set[str]] | None = None
+    issuer = args.issuer.rstrip("/")  # the server drops a trailing slash too
     try:
         bundle = json.loads(args.bundle.read_text(encoding="utf-8"))
         if args.keys:
@@ -755,8 +786,8 @@ def main(argv: list[str] | None = None) -> int:
             registry = json.loads(args.registry.read_text(encoding="utf-8"))
             trusted = keys_from_registry(registry, include_inactive=args.include_inactive)
             limits = scope_limits_from_registry(registry)
-    except (OSError, json.JSONDecodeError, ValueError) as exc:
-        print(f"cannot read input: {exc}", file=sys.stderr)
+    except (OSError, json.JSONDecodeError, ValueError, RecursionError) as exc:
+        print(f"cannot read input: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
     if args.skew < 0:
         print("--skew must not be negative", file=sys.stderr)
@@ -770,7 +801,7 @@ def main(argv: list[str] | None = None) -> int:
     result = verify_bundle(
         bundle,
         trusted_keys=trusted,
-        expected_issuer=args.issuer,
+        expected_issuer=issuer,
         as_of=as_of,
         clock_skew_seconds=args.skew,
         scope_limits=limits,

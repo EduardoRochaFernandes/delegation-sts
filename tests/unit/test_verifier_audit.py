@@ -450,3 +450,104 @@ def test_the_pass_text_says_what_is_not_proven(chain) -> None:
 
     for phrase in ("issued at all", "identifiers", "audience", "revoked", "exact scope"):
         assert phrase in text, phrase
+
+
+# --- a second cold read: what a PASS was still willing to say ---------------------
+
+
+def test_a_bundle_with_no_delegation_in_it_is_not_a_pass(chain) -> None:
+    """A root record typed by hand, no signature anywhere, printed "PASS - every
+    hop is signed". There is nothing in it to verify, and it now says that."""
+    root = copy.deepcopy(chain["bundle"]["hops"][-1])
+    root["scope"] = ["read", "write", "admin"]
+    bundle = {
+        "version": 1,
+        "issuer": chain["settings"].issuer,
+        "subject_jti": root["jti"],
+        "hops": [root],
+        "client_keys": {},
+    }
+
+    result = _verify(chain, bundle)
+
+    assert result.ok is False
+    assert any("never delegated" in f for f in result.failures), result.failures
+    assert "PASS" not in _render(result, bundle)
+
+
+def test_a_chain_over_a_subject_who_never_signed_does_not_verify() -> None:
+    """`backend` signs "to frontend, about agent", and the root record claims that
+    backend holds a token whose subject is agent. The server cannot produce that:
+    a root token's subject is the client it was issued to. The verifier took the
+    first signer from that unsigned record, so anyone could be shown delegating
+    somebody else's authority."""
+    backend, frontend = Signer("backend"), Signer("frontend")
+    proof = _assertion(backend, to="frontend", subject=SUBJECT)
+    bundle, _ = build(assertion=proof, root_client_id="backend")
+    bundle["hops"][0]["chain_hash"] = _link_hash(None, proof)
+
+    result = verify_bundle(
+        bundle,
+        trusted_keys={"backend": backend.jwks(), "frontend": frontend.jwks()},
+        expected_issuer=SYNTHETIC_ISSUER,
+    )
+
+    assert result.ok is False
+    assert any("a root token's subject is its own client" in f for f in result.failures)
+
+
+@pytest.mark.parametrize("version", [True, 1.0, "1", [1], None, 2])
+def test_only_the_integer_one_is_version_one(chain, version) -> None:
+    """`True == 1` and `1.0 == 1` in Python."""
+    tampered = copy.deepcopy(chain["bundle"])
+    tampered["version"] = version
+
+    result = _verify(chain, tampered)
+
+    assert result.ok is False
+    assert any("version" in f for f in result.failures)
+
+
+def test_an_assertion_used_before_its_not_before_time_fails_the_hop() -> None:
+    """The delegator signed `nbf` too; the verifier used to switch it off."""
+    agent, frontend = Signer(SUBJECT), Signer("frontend")
+    issued = datetime.now(UTC)
+    keys = {SUBJECT: agent.jwks(), "frontend": frontend.jwks()}
+
+    def audit(nbf_offset: int):
+        proof = _assertion(agent, to="frontend", issued=issued)
+        payload = proof.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        claims["nbf"] = int(issued.timestamp()) + nbf_offset
+        resigned = agent.sign(claims)
+        bundle, _ = build(assertion=resigned, issued=issued)
+        bundle["hops"][0]["chain_hash"] = _link_hash(None, resigned)
+        return verify_bundle(bundle, trusted_keys=keys, expected_issuer=SYNTHETIC_ISSUER)
+
+    assert audit(-10).ok, "an nbf already passed must not fail the hop"
+    too_early = audit(+200)
+    assert too_early.ok is False
+    assert any("before its nbf" in f for f in too_early.failures)
+
+
+def test_the_cli_accepts_the_issuer_with_a_trailing_slash(chain, tmp_path, capsys) -> None:
+    """The server drops one; an auditor copying a URL should not fail for it."""
+    bundle, registry = tmp_path / "bundle.json", tmp_path / "clients.json"
+    bundle.write_text(json.dumps(chain["bundle"]), encoding="utf-8")
+    registry.write_text(json.dumps(_registry_document(chain)), encoding="utf-8")
+
+    status = main(
+        [str(bundle), "--registry", str(registry), "--issuer", chain["settings"].issuer + "/"]
+    )
+
+    assert status == 0
+    capsys.readouterr()
+
+
+def test_the_cli_reports_json_nested_too_deeply_to_read(chain, tmp_path, capsys) -> None:
+    bundle, registry = tmp_path / "bundle.json", tmp_path / "clients.json"
+    bundle.write_text("[" * 200_000 + "]" * 200_000, encoding="utf-8")
+    registry.write_text(json.dumps({"clients": {}}), encoding="utf-8")
+
+    assert main([str(bundle), "--registry", str(registry), "--issuer", "https://x.example"]) == 2
+    assert "cannot read input" in capsys.readouterr().err

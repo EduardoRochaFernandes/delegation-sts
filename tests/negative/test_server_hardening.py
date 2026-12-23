@@ -404,3 +404,294 @@ def test_tokens_keep_verifying_across_a_rotation_driven_by_requests() -> None:
     assert http.post("/introspect", data={**rc.form(settings), "token": token}).json()["active"]
     fresh = http.post("/token", data=rc.form(settings)).json()["access_token"]
     assert claims_of(fresh)["iss"] == settings.issuer
+
+
+# --- a second cold read ---------------------------------------------------------------
+
+
+def _small_world(proving_settings, **stores):
+    agent = RegisteredClient(client_id="agent")
+    frontend = RegisteredClient(client_id="frontend")
+    registry = ClientRegistry.from_mapping(
+        {
+            "clients": {
+                "agent": agent.registry_entry(
+                    allowed_scopes=["read", "write"], max_delegation_depth=0
+                ),
+                "frontend": frontend.registry_entry(
+                    allowed_scopes=["read"], max_delegation_depth=4, serves_audiences=[RESOURCE]
+                ),
+            }
+        }
+    )
+    http = TestClient(
+        create_app(settings=proving_settings, registry=registry, **stores),
+        raise_server_exceptions=False,
+    )
+
+    def root(scope: str | None = None) -> str:
+        body = agent.form(proving_settings, grant_type="client_credentials")
+        body["resource"] = RESOURCE
+        if scope:
+            body["scope"] = scope
+        return http.post("/token", data=body).json()["access_token"]
+
+    return {
+        "http": http,
+        "settings": proving_settings,
+        "agent": agent,
+        "frontend": frontend,
+        "root": root,
+    }
+
+
+def test_a_503_from_a_full_token_quota_spends_nothing_and_records_nothing(
+    proving_settings,
+) -> None:
+    """The server answered "retry shortly" and had already burned the delegator's
+    single-use signature, and kept an evidence record for a hop that never
+    happened. Both are put back."""
+    tokens = TokenStore(max_tokens=100, max_tokens_per_client=1)
+    world = _small_world(proving_settings, token_store=tokens)
+    http, settings, agent, frontend = (world[k] for k in ("http", "settings", "agent", "frontend"))
+    # frontend's quota of one is used up by a token of its own.
+    own = frontend.form(settings, grant_type="client_credentials")
+    own["resource"] = RESOURCE
+    assert http.post("/token", data=own).status_code == 200
+
+    subject = world["root"]()
+    proof = agent.delegation_assertion(settings, to="frontend", subject="agent", scope="read")
+    full = _exchange(world, frontend, subject, proof, SECOND_RESOURCE)
+
+    assert (full.status_code, full.json()["error"]) == (503, "temporarily_unavailable")
+    assert http.get("/healthz").json()["recorded_hops"] == 0, "evidence of a hop that never was"
+
+    tokens._max_per_client = 2  # noqa: SLF001 - quota frees up, as it would on expiry
+    retried = _exchange(world, frontend, subject, proof, SECOND_RESOURCE)
+    assert retried.status_code == 200, "the 503 had spent the assertion it said to retry with"
+    assert http.get("/healthz").json()["recorded_hops"] == 1
+
+
+@pytest.mark.parametrize("typ", ["client-authentication+jwt", "JWT", "Client-Authentication+JWT"])
+def test_the_explicit_client_authentication_type_is_accepted(typ, proving_settings) -> None:
+    """RFC 10070 s4 says a client assertion SHOULD be typed this way. The server
+    claimed to follow that RFC and refused its recommended header."""
+    world = _small_world(proving_settings)
+    body = world["agent"].form(world["settings"], grant_type="client_credentials")
+    body["resource"] = RESOURCE
+    body["client_assertion"] = world["agent"].assertion(world["settings"], header={"typ": typ})
+
+    assert world["http"].post("/token", data=body).status_code == 200
+
+
+@pytest.mark.parametrize("typ", ["at+jwt", "dlg+jwt", "authorization-grant+jwt", ""])
+def test_any_other_type_is_still_refused_as_a_client_assertion(typ, proving_settings) -> None:
+    world = _small_world(proving_settings)
+    body = world["agent"].form(world["settings"], grant_type="client_credentials")
+    body["resource"] = RESOURCE
+    body["client_assertion"] = world["agent"].assertion(world["settings"], header={"typ": typ})
+
+    response = world["http"].post("/token", data=body)
+
+    assert (response.status_code, response.json()["error"]) == (400, "invalid_client")
+
+
+def test_a_hop_assertion_is_not_accepted_before_its_not_before_time(proving_settings) -> None:
+    """Client assertions honoured `nbf`; hop assertions ignored it."""
+    world = _small_world(proving_settings)
+    settings, agent, frontend = world["settings"], world["agent"], world["frontend"]
+    now = int(datetime.now(UTC).timestamp())
+
+    def attempt(nbf: int):
+        proof = agent.delegation_assertion(
+            settings, to="frontend", subject="agent", scope="read", claims={"nbf": nbf}
+        )
+        return _exchange(world, frontend, world["root"](), proof, SECOND_RESOURCE)
+
+    assert attempt(now - 30).status_code == 200
+    assert attempt(now + 30).status_code == 200, "inside the clock tolerance"
+    early = attempt(now + 250)
+    assert (early.status_code, early.json()["error"]) == (400, "invalid_request")
+
+
+@pytest.mark.parametrize("granted", ["write", ""], ids=["a scope the token lacks", "no scope"])
+def test_an_exchange_that_would_carry_no_scope_at_all_is_refused(granted, proving_settings) -> None:
+    """It used to return 200 and a token with no `scope` claim: a chain extended
+    while authorising nothing."""
+    world = _small_world(proving_settings)
+    proof = world["agent"].delegation_assertion(
+        world["settings"], to="frontend", subject="agent", scope=granted
+    )
+
+    response = _exchange(world, world["frontend"], world["root"]("read"), proof, SECOND_RESOURCE)
+
+    assert response.status_code == 400
+    assert "access_token" not in response.json()
+
+
+def _oauth_refusal(response) -> None:
+    assert response.status_code == 400, (response.status_code, response.text[:200])
+    assert response.json()["error"] == "invalid_request"
+    assert set(response.json()) == {"error", "error_description"}
+    assert response.headers["cache-control"] == "no-store"
+
+
+def test_a_multipart_upload_is_refused_before_it_is_read(proving_settings) -> None:
+    """An unauthenticated caller could have a file of any size spooled to disk,
+    and was answered with a validation dump naming framework internals."""
+    world = _small_world(proving_settings)
+
+    response = world["http"].post(
+        "/token",
+        data={"grant_type": "client_credentials"},
+        files={"client_assertion": ("a.bin", b"x" * 1024, "application/octet-stream")},
+    )
+
+    _oauth_refusal(response)
+    assert "Temporary" not in response.text
+
+
+@pytest.mark.parametrize("path", ["/token", "/introspect", "/revoke", "/evidence"])
+def test_an_oversized_body_is_refused_on_every_endpoint(path, proving_settings) -> None:
+    from sts.app import MAX_BODY_BYTES
+
+    world = _small_world(proving_settings)
+
+    response = world["http"].post(
+        path,
+        content=b"token=" + b"a" * (MAX_BODY_BYTES + 1),
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+
+    _oauth_refusal(response)
+
+
+def test_an_oversized_body_sent_without_a_length_is_refused_too(proving_settings) -> None:
+    from sts.app import MAX_BODY_BYTES
+
+    world = _small_world(proving_settings)
+
+    def chunks():
+        yield b"token="
+        for _ in range(MAX_BODY_BYTES // 1024 + 8):
+            yield b"a" * 1024
+
+    response = world["http"].post(
+        "/introspect",
+        content=chunks(),
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+
+    _oauth_refusal(response)
+
+
+def test_a_body_of_another_content_type_is_refused(proving_settings) -> None:
+    world = _small_world(proving_settings)
+
+    response = world["http"].post("/token", json={"grant_type": "client_credentials"})
+
+    _oauth_refusal(response)
+
+
+def test_too_many_parameters_are_refused_in_the_same_shape(proving_settings) -> None:
+    """The framework's own limit answered with its own error format."""
+    world = _small_world(proving_settings)
+
+    response = world["http"].post(
+        "/token",
+        content="&".join(f"p{i}=1" for i in range(1500)),
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+
+    _oauth_refusal(response)
+
+
+# --- registry keys -----------------------------------------------------------------
+
+
+def _jwk(key, **extra):
+    return key.as_dict(private=False) | {"kid": key.thumbprint(), **extra}
+
+
+def test_a_key_the_server_could_never_verify_with_is_refused() -> None:
+    """A P-384 or Ed25519 key loaded, and the client then simply never worked."""
+    from joserfc.jwk import ECKey, OKPKey
+
+    for key in (ECKey.generate_key("P-384"), OKPKey.generate_key("Ed25519")):
+        with pytest.raises(ClientRegistryError, match="only"):
+            ClientRegistry.from_mapping({"clients": {"svc": _entry(jwks=[_jwk(key)])}})
+
+
+def test_a_key_marked_for_encryption_is_refused() -> None:
+    from joserfc.jwk import ECKey
+
+    with pytest.raises(ClientRegistryError, match="signature key"):
+        ClientRegistry.from_mapping(
+            {"clients": {"svc": _entry(jwks=[_jwk(ECKey.generate_key("P-256"), use="enc")])}}
+        )
+
+
+def test_two_clients_cannot_be_registered_with_the_same_key() -> None:
+    """Each could sign as the other, and a chain could not say who delegated."""
+    shared = RegisteredClient(client_id="first")
+
+    with pytest.raises(ClientRegistryError, match="same key"):
+        ClientRegistry.from_mapping(
+            {
+                "clients": {
+                    "first": shared.registry_entry(),
+                    "second": shared.registry_entry(),
+                }
+            }
+        )
+
+
+# --- rotation cannot outrun the tokens it signed -------------------------------------
+
+
+def test_rotating_faster_than_tokens_expire_is_refused() -> None:
+    """With staging 2s and an interval of 3s the server ran, and a token's key
+    left the JWKS with most of its life remaining."""
+    with pytest.raises(ValueError, match="key_rotation_interval_seconds"):
+        Settings(
+            access_token_ttl_seconds=3600,
+            key_retirement_grace_seconds=3700,
+            key_staging_seconds=600,
+            key_rotation_interval_seconds=700,
+        )
+
+
+def test_the_published_key_set_never_exceeds_its_cap_during_rotation() -> None:
+    store = KeyStore()
+    now = datetime.now(UTC)
+    interval, staging = timedelta(minutes=30), timedelta(minutes=10)
+
+    for step in range(40):
+        now += timedelta(minutes=11)
+        store.maintain(now, rotation_interval=interval, staging=staging)
+        assert len(store.published(now)) <= 4, f"step {step}"
+
+
+# --- importing the server does not start one -----------------------------------------
+
+
+def test_importing_the_app_module_reads_no_configuration_and_builds_nothing() -> None:
+    """`import sts.app` used to build the default app: it read the environment,
+    generated keys and logged a start-up line, so a stray STS_ variable could
+    break anything that imported it."""
+    import os
+    import subprocess
+    import sys
+
+    env = os.environ | {"STS_CLIENT_REGISTRY_PATH": "no-such-file.json"}
+    done = subprocess.run(  # noqa: S603 - fixed argv, this interpreter
+        [sys.executable, "-c", "import sts.app; print('imported')"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert "STS ready" not in done.stderr

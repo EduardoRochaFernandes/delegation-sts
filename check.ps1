@@ -16,19 +16,19 @@ Write-Host "`n=== ruff lint ===" -ForegroundColor Cyan
 if ($LASTEXITCODE -ne 0) { $failed += "lint" }
 
 Write-Host "`n=== unit tests ===" -ForegroundColor Cyan
-& $py -m pytest tests/unit -q
+& $py -m pytest tests/unit
 if ($LASTEXITCODE -ne 0) { $failed += "unit" }
 
 Write-Host "`n=== negative tests (must reject) ===" -ForegroundColor Cyan
-& $py -m pytest tests/negative -q
+& $py -m pytest tests/negative
 if ($LASTEXITCODE -ne 0) { $failed += "negative" }
 
 Write-Host "`n=== interop + differential (differential needs a Keycloak; skipped without) ===" -ForegroundColor Cyan
-& $py -m pytest tests/interop tests/differential -q
+& $py -m pytest tests/interop tests/differential
 if ($LASTEXITCODE -ne 0) { $failed += "interop" }
 
-Write-Host "`n=== full suite with coverage of intent ===" -ForegroundColor Cyan
-& $py -m pytest -q
+Write-Host "`n=== the whole suite, once more, as CI runs it ===" -ForegroundColor Cyan
+& $py -m pytest
 if ($LASTEXITCODE -ne 0) { $failed += "full" }
 
 if ($failed.Count -gt 0) {

@@ -31,9 +31,9 @@ replayed onto a different chain, or onto a different token in the same chain.
 
 with `chain_hash(0)` the empty string. Changing any stored assertion changes its
 digest, which changes every link after it, so tampering is detectable by
-recomputation — and `verifier/` does that recomputation offline, from the stored
-assertions and the published keys, without trusting the STS's own account of the
-chain.
+recomputation — and `verifier/` does that recomputation offline, from an exported
+bundle of the stored assertions and from client keys the auditor supplies,
+without trusting the STS's own account of who authorised what.
 
 What this still does not give you
 ---------------------------------
@@ -140,7 +140,9 @@ class DelegationAssertion:
 class AssertionStore:
     """Verified assertions, keyed by the chain hash they produced.
 
-    The offline verifier reads this; the STS only appends to it.
+    What evidence bundles are built from. The server adds to it when a hop is
+    accepted, takes an entry back out if the token could not then be issued, and
+    otherwise discards only as described below.
 
     Retention follows the token store: an assertion is kept at least until the
     token it authorised has expired, and is only discarded after that when the
@@ -167,9 +169,9 @@ class AssertionStore:
         *,
         retain_until: datetime | None = None,
         now: datetime | None = None,
-    ) -> None:
+    ) -> bool:
         """Keep an assertion. ``retain_until`` is when its token expires; without
-        one the assertion is never discarded."""
+        one the assertion is never discarded. Returns whether it was new."""
         with self._lock:
             existing = self._by_chain_hash.get(chain_hash)
             if existing is not None and existing.raw != assertion.raw:
@@ -181,6 +183,14 @@ class AssertionStore:
             self._by_chain_hash[chain_hash] = assertion
             if retain_until is not None:
                 self._retain_until[chain_hash] = retain_until
+            return existing is None
+
+    def discard(self, chain_hash: str) -> None:
+        """Remove an assertion recorded for an exchange that then issued nothing,
+        so the store holds evidence of hops that happened and not of attempts."""
+        with self._lock:
+            self._by_chain_hash.pop(chain_hash, None)
+            self._retain_until.pop(chain_hash, None)
 
     def _make_room_locked(self, moment: datetime) -> None:
         if len(self._by_chain_hash) < self._max:
@@ -191,16 +201,6 @@ class AssertionStore:
         # The oldest one only: evidence is kept as long as there is room.
         del self._by_chain_hash[expired[0][1]]
         del self._retain_until[expired[0][1]]
-
-    def reserve(self, now: datetime | None = None) -> None:
-        """Make sure one more assertion can be recorded, or raise.
-
-        Called before an assertion is marked as used, so that a store full of
-        live evidence refuses the exchange without spending the delegator's
-        signature.
-        """
-        with self._lock:
-            self._make_room_locked(now or datetime.now(UTC))
 
     def get(self, chain_hash: str) -> DelegationAssertion | None:
         with self._lock:
@@ -336,6 +336,9 @@ def verify_delegation_assertion(
     issued_at = _numeric(verified, "iat")
     if issued_at > now + skew:
         raise InvalidDelegation("delegation_issued_in_future")
+    if "nbf" in verified and _numeric(verified, "nbf") > now + skew:
+        # Optional, but when the delegator sets it, it is part of what they signed.
+        raise InvalidDelegation("delegation_not_yet_valid")
     if expires_at - issued_at > MAX_DELEGATION_LIFETIME:
         raise InvalidDelegation("delegation_lifetime_too_long")
 
@@ -378,3 +381,14 @@ def consume_delegation_assertion(
         raise TemporarilyUnavailable("delegation_replay_cache_full") from exc
     if not first_use:
         raise InvalidDelegation("delegation_replayed")
+
+
+def release_delegation_assertion(assertion: DelegationAssertion, *, jti_cache: JtiCache) -> None:
+    """Undo ``consume_delegation_assertion`` for an exchange that issued nothing.
+
+    The delegator signed for one exchange. If the server accepted the request and
+    then could not issue the token - a quota, a full store - the signature has
+    not been used for anything, and the client is told to retry. It must be able
+    to.
+    """
+    jti_cache.release(f"dlg:{assertion.delegator}", assertion.jti)
