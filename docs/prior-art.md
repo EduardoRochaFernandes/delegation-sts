@@ -18,10 +18,11 @@ it on. The scheme guarantees that authority only ever shrinks. What it does not
 say is *who* the next holder is: anyone who receives the token can attenuate it
 further, and the credential carries no statement of the form "A authorised B".
 
-This project needs the second statement. The auditor's question from Keycloak
-issue [#50690](https://github.com/keycloak/keycloak/issues/50690) is not "could
-this authority have grown" — attenuation already answers that. It is "**who
-authorised whom**, and can you show me". That requires each hop to name its
+This project needs the second statement. The auditor's question — raised in a
+comment on Keycloak issue [#50690](https://github.com/keycloak/keycloak/issues/50690),
+which itself asks for documented delegation examples — is not "could this
+authority have grown"; attenuation already answers that. It is "**who authorised
+whom**, and can you show me". That requires each hop to name its
 delegatee and be signed by the delegating party, which is a different mechanism
 from caveat attenuation.
 
@@ -89,7 +90,7 @@ correct them.
 
 | Project | What it does | Relationship |
 |---|---|---|
-| **Keycloak** | Full IdP; implements RFC 8693, with delegation marked experimental | The motivating gap: issue #50690 asks what an auditor can establish after a delegated exchange, and has no answer. Not yet reproduced locally — Phase 3's differential tests are still skipped pending Docker |
+| **Keycloak** | Full IdP; implements RFC 8693. Standard token exchange is supported; delegation is a preview feature | **Compared directly**, against a running 26.8.4: [keycloak-comparison.md](keycloak-comparison.md). Its delegation is user-to-agent, authorised by a `may_act` claim Keycloak itself writes, and stops after one hop. It does not attempt service-to-service chains, which is the case this project takes on |
 | **Ory Hydra** | Certified OAuth2/OIDC server | Whether it implements RFC 8693, and whether hops carry proof, is **unchecked** |
 | **SPIFFE / SPIRE** | Workload identity, short-lived SVIDs, attestation-based issuance | Answers *how a workload proves what it is*. This answers *who authorised it to act for whom*. Complementary. SPIRE's delegated identity API has **not** been examined and may overlap more than assumed |
 | **Entra Agent ID / Agent 365** | Registers and governs Microsoft-platform agents; sponsors, expiry, access packages | Product-level governance inside one vendor's tenant, not a protocol mechanism. Does not produce an artefact a third party can verify |
@@ -112,8 +113,9 @@ correct them.
 - [ ] Read Birgisson et al., *Macaroons: Cookies with Contextual Caveats*
       (NDSS 2014), and correct the comparison table
 - [ ] Read the biscuit specification; find its current URL
-- [ ] Run Keycloak and perform a delegated token exchange by hand; record what its
-      token actually looks like (this also unblocks the skipped differential tests)
+- [x] Run Keycloak and perform a delegated token exchange; record what its token
+      actually looks like — done against 26.8.4, see
+      [keycloak-comparison.md](keycloak-comparison.md) and `tests/differential/`
 - [ ] Check whether Ory Hydra implements RFC 8693
 - [ ] Examine SPIRE's delegated identity API
 - [ ] Search for existing RFC 8693 implementations that verify hop authorisation

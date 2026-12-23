@@ -4,8 +4,12 @@ What the server needs to start, what it refuses to do without, and how it fails.
 
 ## Starting it
 
+Install first (`python -m venv .venv`, then
+`.\.venv\Scripts\python.exe -m pip install -e ".[dev]"`; on Linux and macOS the
+interpreter is `.venv/bin/python`).
+
 ```powershell
-.\.venv\Scripts\python.exe -m uvicorn sts.app:app --reload
+.\.venv\Scripts\python.exe -m uvicorn sts.app:app
 ```
 
 It will start with no configuration, but it will not **do** much:
@@ -60,7 +64,7 @@ shared `.env` are ignored rather than fatal.
 | `resource_audiences` | *(empty)* | Cannot contain the issuer or this server's own endpoints |
 | `require_delegation_assertions` | **true** | Turning it off returns the server to RFC 8693's unproven chain. A weakening, not a neutral option |
 | `replay_cache_max_entries(_per_client)` | 50000 / 2000 | Per-client quota exists so one client cannot lock out the rest |
-| `token_store_max(_per_client)` | 50000 / 2000 | Same reason |
+| `token_store_max(_per_client)` | 50000 / 2000 | Same reason. Expired records are kept as evidence until a store is full |
 
 Several of these are validated against each other at startup and will refuse to
 load rather than run in an unsafe combination.
@@ -79,34 +83,63 @@ private key material. See [clients.example.json](../clients.example.json).
 | `may_introspect` | Lets it introspect **other** clients' tokens. A resource server needs it; an agent does not. It does not grant revocation |
 | `active` | Must be a real boolean. `"false"` as a string is refused, because `bool("false")` is `True` |
 
-## Verifying a chain
+## Getting evidence out, and verifying it
 
 ```powershell
-.\.venv\Scripts\python.exe -m verifier.verify_chain bundle.json --keys trusted_keys.json --issuer https://sts.example.com
+# as the client that holds the token, authenticated like any other request
+curl.exe -X POST http://localhost:8000/evidence -d "token=<access token>" `
+     -d "client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer" `
+     -d "client_assertion=<signed assertion>" -o bundle.json
+
+.\.venv\Scripts\python.exe -m verifier.verify_chain bundle.json --registry clients.json --issuer https://sts.example.com
 ```
 
-`--keys` is **required**, and must come from somewhere other than the server
-being audited — the registry under change control, each client directly, or a key
-transparency log. The bundle carries its own copy of the keys, and the verifier
-**never uses them**; it compares them against the trusted set and warns on any
-difference. An earlier version read the keys from the bundle, which made the
-whole exercise circular: see [review 0005](reviews/0005-phase-4.md).
+`POST /evidence` returns the bundle for the chain behind a token: the token
+records, the signed assertion for each hop, and the public keys involved. It
+contains **no access tokens**. The rule for who may ask is the introspection
+rule — the client the token was issued to, or one flagged `may_introspect` —
+and everyone else gets the same answer as for a token that does not exist.
+[ADR 0008](adr/0008-evidence-export.md) has the reasoning.
+
+Records live in process memory. They are kept after a token expires and are only
+discarded when a store is full, but a restart loses them, so **export a bundle
+while the server that issued the chain is still running**.
+
+The verifier needs a **trust anchor**, and it must come from somewhere other
+than the server being audited:
+
+- `--registry clients.json` — the deployment's client registry, from wherever it
+  is kept under change control; or
+- `--keys trusted_keys.json` — `{client_id: {"keys": [jwk, ...]}}`, for keys
+  obtained from each client directly or from a transparency log.
+
+The bundle carries its own copy of the keys, and the verifier **never uses
+them**; it compares them against the trusted set and warns on any difference. An
+earlier version read the keys from the bundle, which made the whole exercise
+circular: see [review 0005](reviews/0005-phase-4.md).
 
 `--as-of` pins the audit to a time the auditor knows independently. Without it,
 each assertion is checked against the issuance time recorded in the bundle, which
 only establishes internal consistency.
 
-### Getting a bundle out of a running server
+Exit status: `0` verified, `1` did not verify, `2` the input could not be read.
 
-**You currently cannot.** `sts.evidence.build_bundle` is library-only, and
-because every store is in process memory there is no way to export a bundle from
-outside the process that issued the tokens. The demo builds one in-process.
+A PASS covers what the delegators signed. It does not cover each token's
+audience or timestamps, revocation, or the first token's scope: those are the
+server's records, and the verifier says so with every PASS.
 
-This is a real consequence of the single-process design, not an oversight to be
-worked around with an HTTP endpoint — an unauthenticated `/evidence/{jti}` would
-hand out the whole chain of custody to anyone who asked. Doing it properly means
-either persisting the stores or exposing an authenticated, authorisation-checked
-export. Neither is implemented.
+## With Docker
+
+```bash
+docker compose up --build
+```
+
+Builds one image and runs three containers from it: one generates throwaway
+client keys, one is the server (started from the public halves only, read-only
+filesystem, no capabilities), one plays the three clients and then verifies the
+result offline. Watch the `demo` container's output for `PASS` and then `FAIL`;
+it exits 0 when both happened as they should. The server stays up on
+`http://127.0.0.1:8000` until you stop it.
 
 ## Failure modes worth knowing
 
@@ -123,8 +156,9 @@ export. Neither is implemented.
 
 ```powershell
 .\check.ps1                                   # format, lint, unit, negative, interop, full
-.\.venv\Scripts\python.exe tools\mutate.py    # mutation tests; refuses a dirty tree
-.\.venv\Scripts\python.exe -m demo.run_demo   # the five-minute walkthrough
+.\.venv\Scripts\python.exe tools\mutate.py    # mutation tests, on a copy of the tree
+.\.venv\Scripts\python.exe -m demo.run_demo   # the chain, in one process
+.\.venv\Scripts\python.exe -m demo.live       # the chain, over real HTTP
 ```
 
 Warnings are errors in the test suite. Known third-party deprecations are listed

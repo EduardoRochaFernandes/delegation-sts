@@ -25,8 +25,8 @@ a delegated access token are rejected rather than quietly downgraded.
 Impersonation erases exactly the fact this project exists to record. A token that
 cannot be distinguished from one the subject obtained directly makes the question
 "who actually did this, and who authorised them" unanswerable from the token —
-which is the auditor's question from Keycloak issue #50690 that motivated the
-whole project.
+which is the auditor's question that motivated the whole project (it is put
+plainly in a comment on Keycloak issue #50690).
 
 Supporting both and letting configuration choose would mean the interesting
 property is optional, and an optional audit trail is not an audit trail.

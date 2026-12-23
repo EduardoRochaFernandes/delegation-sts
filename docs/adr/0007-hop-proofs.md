@@ -6,8 +6,9 @@
 
 RFC 8693 §4.1 records *who acted* in the nested `act` claim, but says nothing
 about proving that hop N-1 authorised hop N. A resource server, and an auditor
-afterwards, must take the token service's word for the whole chain. Keycloak
-issue #50690 asks exactly this question and has no answer.
+afterwards, must take the token service's word for the whole chain. A comment
+on Keycloak issue #50690 asks exactly this question — what an auditor can
+establish afterwards — and had no reply when this was written.
 
 Phases 1–3 built a chain that is bounded, cycle-free, scope-narrowing and
 revocable — and still entirely unproven. This ADR is the contribution.
@@ -42,7 +43,8 @@ Four rules make it evidence rather than decoration:
 assertions and from public keys **the auditor supplies** — not from the bundle.
 Review 0005 found the first version reading the keys out of the bundle it was
 checking, which made the whole exercise circular: a chain forged with the
-attacker's own key verified cleanly. `--keys` is now required. It verifies
+attacker's own key verified cleanly. A trust anchor is now required: `--keys`,
+or `--registry` for the deployment's own client registry file. It verifies
 signatures with PyJWT rather than the server's JOSE library, and reimplements the
 hash construction rather than importing it, so a shared bug cannot cancel itself
 out. A test checks the two implementations against each other — that is where the

@@ -11,7 +11,7 @@ README rather than be quietly dropped.
 | STS signing private keys | Possession allows minting any token, as any subject, with any chain |
 | Client private keys | Possession allows impersonating that client and delegating as it |
 | Delegation assertions | The evidence that a hop was authorised; forgery breaks the audit trail |
-| Audit log | The record an auditor relies on; silent mutation defeats the project's purpose |
+| Evidence bundles | What an auditor takes away; they must not contain credentials, and what they do not prove must be stated |
 
 ## Defended
 
@@ -73,6 +73,15 @@ README rather than be quietly dropped.
 | A registry mistake allowing an unbounded chain | `MAX_CHAIN_DEPTH` caps any per-client allowance at 10 | `test_the_hard_ceiling_bounds_a_registry_that_allows_too_much` |
 | The subject reappearing as an actor on its own chain | Refused once the token has been delegated | `test_the_subject_cannot_reappear_as_an_actor_on_its_own_chain` |
 | An exchanged token aimed at an unrelated service | Opt-in `may_target_audiences` per client | `test_a_client_can_be_held_to_a_set_of_downstream_audiences` |
+| **Reading another client's chain of custody through the evidence endpoint** | `POST /evidence` follows the introspection rule: the token's holder, or a client flagged `may_introspect`. A refusal is byte-identical to the answer for an unknown token | `tests/negative/test_evidence_export.py` |
+| A bearer token or private key leaking through an evidence bundle | The bundle holds records, signed assertions and public keys only | `test_the_exported_bundle_contains_no_access_token`, `test_the_exported_bundle_contains_no_private_key_material` |
+| **A forged chain verifying because the verifier trusted the bundle's own keys** | The trust anchor is supplied by the auditor and is mandatory; the bundle's keys are compared, never used | `test_a_bundle_forged_from_scratch_does_not_verify`, `test_the_cli_refuses_to_run_without_a_trust_anchor` |
+| A bundle for one chain passed off as evidence for another token | `subject_jti` must be the bundle's newest record | `test_a_bundle_cannot_be_relabelled_as_evidence_for_another_token` |
+| A record with an unreadable time switching off the "valid when issued" check | Every record must carry usable times, and may not outlive the token it came from | `test_no_record_with_an_unreadable_time_verifies` |
+| Any altered byte of any signed assertion verifying | Covered by the signature, and by the chain hash for the bits base64 leaves unused | `test_no_single_character_change_to_an_assertion_verifies` (property-based) |
+| A malformed token, assertion or bundle crashing the server or the verifier | Stated as rules and attacked with generated input | `tests/negative/test_properties.py` |
+| **An unauthenticated health probe discarding audit records** | `/healthz` is read-only; expired records are discarded only when a store is full | `test_a_health_probe_does_not_discard_expired_records` |
+| The assertion store filling up and refusing every exchange for ever | Assertions whose token has expired are discarded when, and only when, the store is full; live evidence is never dropped to make room | `test_a_full_assertion_store_discards_only_what_has_expired` |
 
 ## Not defended — current gaps
 
@@ -87,7 +96,10 @@ These are real and must not be presented as solved.
 | **A revoked token keeps a valid signature until it expires** | A resource server that only checks the signature keeps accepting it. Anything needing prompt revocation must introspect. This is inherent to self-contained tokens, not a bug | Documented; asserted by `test_a_revoked_token_still_verifies_cryptographically` |
 | **No per-client audience entitlement** | Any authenticated client may request any configured resource. `resource_audiences` is a server-wide list, **not an authorization boundary** — Phase 3 must not treat it as one | Noted in ADR 0004 and review 0003; gap, not a bug |
 | **`may_introspect` is global, not per-audience** | A flagged resource server sees the jti, client_id, scope and audience of every token, for every resource | Review 0003 finding 5; the right next step, not implemented |
-| `/healthz` is unauthenticated and purges under the store lock | Exposes counters and the active `kid`; an O(n) sweep is reachable by anyone | Noted, not fixed |
+| `/healthz` is unauthenticated | Exposes counters and the active `kid`, and counts live tokens in O(n) under the store lock. It no longer modifies anything | Noted, not fixed |
+| **A bundle's unsigned fields** | No delegator signs a token's audience, its timestamps, whether it was revoked, the newest token's identifier, or the first token's scope. They are the server's records; someone who can rewrite a bundle can change them and it still verifies. The verifier prints this with every PASS | Inherent to the mechanism; pinned by `test_what_a_bundle_takes_on_the_servers_word` |
+| **Evidence does not survive a restart** | Records are in process memory. A bundle must be exported while the issuing process is alive | Consistent with the signing keys; documented in `operating.md` |
+| **An auditor needs a client's token-holder, or a `may_introspect` client, to obtain a bundle** | There is no separate auditor role or audit-only credential | Accepted; ADR 0008 |
 | Only one `aud` value per token | A client needing two services requests two tokens | Deliberate narrowing, ADR 0004 |
 | **A rewritten store that rewrites every link after it** | Hash-linking makes tampering *detectable*, not impossible. Someone with write access can alter an assertion and recompute every later `chain_hash` so the chain agrees with itself. They cannot forge a delegator's signature, so an auditor holding independent copies of the assertions still catches it. Publishing the head hash outside the STS would close this and is **not implemented** | Accepted; ADR 0007 |
 | **`require_delegation_assertions` can be switched off** | Returns the server to RFC 8693's unproven chain. Defaults to on; this is a weakening, not a neutral option | Accepted; ADR 0007 |
@@ -97,14 +109,14 @@ These are real and must not be presented as solved.
 | The cycle rule is per-chain, not global | A client can still appear in two different chains derived from the same subject token | Accepted; ADR 0006 |
 | **`may_target_audiences` is off by default** | Empty means "any configured audience". A deployment that does not populate it gets the previous, permissive behaviour — this is opt-in tightening, not a default protection | Accepted; review 0004 finding 4 |
 | `actor_token` has no effect on the issued token | It is validated and discarded; the actor is always the authenticated client. Asserted in a test so the no-op is deliberate | Accepted; review 0004 finding 6 |
-| Audit log append-only by convention, not enforced | An attacker with database write access can rewrite history | Phase 4 — hash-linking makes mutation *detectable*, not impossible |
+| The audit log is ordinary process logging | `sts.audit` records every decision with a `reason_code`, but it is not signed, not hash-linked and not shipped anywhere. Only the delegation chain is tamper-evident | Not planned; the chain, not the log, is the evidence |
 | No rate limiting | Key generation and signature verification are CPU-bound | Not planned; noted |
 | Transport is plain HTTP in development | Tokens observable on the wire | `http://` is permitted only for localhost, 127.0.0.1 and ::1 |
-| Not verified on Python 3.12 | The project claims `>=3.12` but only 3.13 is installed locally; CI covers both | Do not claim 3.12 support until CI has run |
-| No coverage threshold, no type checking in the gate | Untested branches and type errors can land | Candidate for the Phase 2 gate |
+| Developed on Python 3.13 | 3.12 is exercised only by CI, on Linux | CI runs the whole suite on both |
+| No coverage threshold, no type checking in the gate | Untested branches and type errors can land. Mutation testing covers the security checks specifically, not every line | Accepted |
 
 ## Assumptions
 
 - Clients register out of band; there is no dynamic registration, so the client registry is trusted input.
 - Clock skew between clients and the STS is bounded by `clock_skew_seconds` (default 60s).
-- The offline verifier (Phase 4) trusts the published JWKS but **not** the STS's own claims about a chain. That distinction is the whole point and should be stated explicitly in the demo.
+- The offline verifier trusts the **client public keys the auditor supplies** and nothing else. It does not trust the STS's claims about who authorised a hop, and it does not use keys found in the bundle. That distinction is the whole point.

@@ -12,7 +12,9 @@ Nothing advances on red.
 ```
 
 Runs, in order: format check → lint → unit tests → negative tests → interop and
-differential → the whole suite again. Run it **before** starting a change and
+differential → the whole suite again. The differential tests need a running
+Keycloak and are skipped without one ([keycloak-comparison.md](keycloak-comparison.md));
+CI starts one and runs them on every push. Run it **before** starting a change and
 **after** finishing one, so a failure is always attributable to the change in
 front of you.
 
@@ -52,13 +54,16 @@ before the next increment starts.
 | Phase 2 — token issuance, introspection, revocation | 2026-12-20 | 8 defects fixed, 4 accepted. The decisive finding was that the suite could not detect missing signature verification at all. [Review 0003](reviews/0003-phase-2.md) |
 | Phase 3 — RFC 8693 token exchange | 2026-12-20 | 5 code defects fixed, 3 accepted; **five protections had no test at all**, each confirmed by a surviving mutation. All nine now fail a test. [Review 0004](reviews/0004-phase-3.md) |
 
-**All three reviews so far ended in "not sound enough to build the next phase
-on".** That is the process working, not failing. In each case the fix was
-re-verified with the same probe that demonstrated the defect, because a passing
-suite is weaker evidence than reproducing the original attack and watching it
-stop working.
+| Phase 4 — signed hop assertions, offline verifier | 2026-12-20/21 | 1 critical (the verifier trusted keys from the bundle it was checking), 2 high, several smaller; all fixed. [Review 0005](reviews/0005-phase-4.md) |
+| Phase 5 — evidence export, comparison, hardening | 2026-12-23 | Found by the work itself: the project could not be installed from a clean clone, four verifier defects surfaced by property-based tests, and a public claim about a Keycloak issue that the issue did not support. [Review 0006](reviews/0006-phase-5.md) |
 
-Review claims are reproduced before being acted on. Across the three reviews
+**Every review ended with defects that had to be fixed before the next phase.**
+That is the process working, not failing. In each case the fix was re-verified
+with the same probe that demonstrated the defect, because a passing suite is
+weaker evidence than reproducing the original attack and watching it stop
+working.
+
+Review claims are reproduced before being acted on. Across the reviews
 every claim checked this way was real, but the habit is still worth keeping:
 a reviewer's confidence is not evidence, and fixing a non-defect adds risk for
 nothing.
@@ -96,14 +101,19 @@ rule, build the fixture so that *only* that rule can make it pass.
   another check covers it. Six are labelled, each with the reason, and each
   demonstrated rather than assumed. A wrongly labelled equivalent is an untested
   protection hiding behind a comment.
-- **SURVIVED** — nothing failed. Either the protection has no test, or the suite
-  is flaky.
+- **SURVIVED** — every test still passed. The protection has no test.
+- **BROKEN RUN** — pytest did not reach a verdict (it could not collect the
+  tests, or was interrupted). Reported separately and never counted as killed.
 
-**That last ambiguity is real and currently unresolved.** Survivors move between
-runs of the same code. One cause was found and fixed — test assertions had a
-60-second life and could expire mid-test under load — but the rest is not
-diagnosed. So a survivor is a prompt to check that protection on its own, not a
-conclusion. Every survivor reported so far has been killed when run individually.
+**For a while survivors moved between runs of the same code**, and each one was
+killed when run on its own. Two causes were found. Test assertions had a
+60-second life and could expire mid-run under load. And the harness mutated the
+working tree in place and counted `FAILED` lines: anything that touched the tree
+during a run — an edit, another test run — could turn a run into a collection
+error, which prints `ERROR`, not `FAILED`, and was therefore read as "nothing
+failed". Phase 5 reproduced this exactly, by editing a file during a run and
+watching five tested protections be reported as survivors. The harness now works
+on a copy and reads the exit status. See [review 0006](reviews/0006-phase-5.md).
 
 ### Mutate a copy, never the working tree
 
@@ -118,9 +128,10 @@ the suite ran.
 Two rules follow, and they cost nothing:
 
 1. Mutation runs work on a **copy of the repository**, never the shared working
-   tree. `tools/mutate.py` enforces this and refuses to start on a dirty tree.
-2. While a mutation run is in flight, nothing else runs the suite. If a result
-   must be checked, check `git status` first.
+   tree. `tools/mutate.py` copies the project to a temporary directory and
+   mutates only that.
+2. A run is judged by pytest's exit status, after checking that the unmutated
+   copy passes.
 
 The wasted effort here was small. The dangerous version of this mistake is the
 opposite one: a mutation left in place, a green suite, and a conclusion drawn
@@ -140,8 +151,10 @@ from it.
 
 ## A note on what the tests do not prove
 
-`TestClient` exercises the app in-process. It does not prove the module-level
-`app = create_app()` boots under a real ASGI server with default settings, so a
-boot smoke test against `uvicorn` is run separately at each phase boundary. The
-first one found nothing, but it is the only check that would catch a broken
-default configuration.
+Almost every test drives the application in-process through `TestClient`. That
+does not prove the module-level `app = create_app()` boots under a real ASGI
+server from environment variables alone. One test does:
+`tests/interop/test_live_demo.py` starts `uvicorn` as a separate process,
+configured only through the environment, and runs the whole chain over a socket.
+CI also builds the container image and runs the same demo with
+`docker compose`, which is the only place the image is exercised.

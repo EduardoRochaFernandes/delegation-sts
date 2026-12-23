@@ -45,9 +45,10 @@ token, so the chain is exactly as trustworthy as the authorization server that
 emitted it — and no more. An auditor reading the token afterwards is in the same
 position.
 
-That single paragraph is the whole motivation for Phase 4. It is also what
-Keycloak issue [#50690](https://github.com/keycloak/keycloak/issues/50690) is
-asking about, unanswered.
+That single paragraph is the whole motivation for Phase 4. The same question —
+what an auditor can establish afterwards — is raised in a comment on Keycloak
+issue [#50690](https://github.com/keycloak/keycloak/issues/50690), a request for
+delegation examples, and had no reply when this was written.
 
 ### §2.1, §2.2 — request and response
 
@@ -188,5 +189,5 @@ it expires 9 November 2025.
 - RFC 9068 and RFC 7523 end to end
 - The macaroons paper and the biscuit specification — see
   [prior-art.md](prior-art.md), where two comparison claims depend on them
-- Keycloak's token exchange in practice, which also unblocks the skipped
-  differential tests
+- ~~Keycloak's token exchange in practice~~ — done; see
+  [keycloak-comparison.md](keycloak-comparison.md)
