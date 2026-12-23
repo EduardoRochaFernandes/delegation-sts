@@ -260,6 +260,20 @@ def test_what_a_bundle_takes_on_the_servers_word(hop, field, value) -> None:
     assert _verify(tampered).ok is True
 
 
+@pytest.mark.parametrize("scope", [5, "read", {"read": True}, ["read", 7], [["read"]], True])
+@pytest.mark.parametrize("hop", [0, 1, -1], ids=["newest", "middle", "root"])
+def test_a_scope_that_is_not_a_list_of_strings_is_refused(hop, scope) -> None:
+    """Otherwise an unreadable scope would be read as "no scope", which is within
+    every grant, and the record would verify while saying nothing true."""
+    tampered = copy.deepcopy(BUNDLE)
+    tampered["hops"][hop]["scope"] = scope
+
+    result = _verify(tampered)
+
+    assert result.ok is False
+    assert any("not a list of strings" in failure for failure in result.failures)
+
+
 def test_a_record_cannot_claim_to_outlive_the_token_it_came_from() -> None:
     tampered = copy.deepcopy(BUNDLE)
     parent_expiry = datetime.fromisoformat(tampered["hops"][1]["expires_at"])

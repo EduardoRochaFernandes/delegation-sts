@@ -7,14 +7,18 @@ For each named target it applies every registered mutation in turn, runs the
 chosen tests, and reports how many failed. A mutation that fails **nothing** is a
 protection with no test behind it.
 
-Two rules this harness enforces, both learned the hard way:
+Three rules this harness enforces, each learned the hard way:
 
-* It works on a **copy** of the file and restores from that copy, and it refuses
-  to start if the tree is already dirty. Review 0004 raced a reviewer's in-place
-  mutations against the author's test runs for ten minutes.
+* It never touches the working tree. The project is copied to a temporary
+  directory and every mutation is applied and tested there. An earlier version
+  mutated files in place and restored them afterwards, and twice a test run or
+  an edit made at the same time produced results that were simply wrong.
 * It asserts that each mutation's search string was actually found. A mutation
   that silently fails to apply looks exactly like a surviving mutation, which
   once sent the author looking for a test gap that did not exist.
+* It judges a run by pytest's exit status, and first checks that the unmutated
+  copy passes. A run that could not even collect its tests proves nothing, and
+  is reported as broken instead of being counted either way.
 """
 
 from __future__ import annotations
@@ -170,8 +174,8 @@ MUTATIONS: dict[str, list[Mutation]] = {
         Mutation(
             "valid-at-issuance",
             VERIFIER,
-            "                if not (iat <= stamp <= exp):",
-            "                if False:",
+            "            if not (iat <= stamp <= exp):",
+            "            if False:",
         ),
         Mutation(
             "depth-ceiling",
@@ -422,118 +426,117 @@ TEST_PATHS: dict[str, list[str]] = {
 }
 
 
-def _dirty() -> list[str]:
-    """Paths with real changes, ignoring line endings.
-
-    On Windows with `eol=lf` in .gitattributes, writing a file from Python marks
-    it modified even when the content is identical, so a plain `git status`
-    reported the tree dirty after every edit and the harness refused to start.
-    """
-    status = subprocess.run(  # noqa: S603 - fixed argv, no shell, no user input
-        [GIT, "status", "--porcelain"],
+def _copy_project(destination: Path) -> None:
+    """Copy every file git knows about, tracked or not, except ignored ones."""
+    listed = subprocess.run(  # noqa: S603 - fixed argv, no shell, no user input
+        [GIT, "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
         cwd=ROOT,
         capture_output=True,
-        text=True,
-        check=False,
+        check=True,
     )
-    changed = []
-    for line in status.stdout.splitlines():
-        if not line.strip():
-            continue
-        path = line[3:].strip().strip('"')
-        if line.startswith("??"):
-            changed.append(line)
-            continue
-        diff = subprocess.run(  # noqa: S603
-            [GIT, "diff", "--quiet", "--ignore-cr-at-eol", "--", path],
-            cwd=ROOT,
+    for name in listed.stdout.decode("utf-8").split("\0"):
+        source = ROOT / name
+        if name and source.is_file():
+            target = destination / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+
+
+def _pytest(workdir: Path, tests: list[str]) -> subprocess.CompletedProcess[str] | None:
+    """Run the tests in the copy. ``None`` means the run did not finish."""
+    try:
+        return subprocess.run(  # noqa: S603 - fixed argv from this file only
+            [
+                str(PYTHON),
+                "-m",
+                "pytest",
+                *tests,
+                "-q",
+                "-p",
+                "no:cacheprovider",
+                f"--timeout={RUN_TIMEOUT_SECONDS // 2}",
+            ],
+            cwd=workdir,
             capture_output=True,
             text=True,
             check=False,
+            timeout=RUN_TIMEOUT_SECONDS,
         )
-        if diff.returncode != 0:
-            changed.append(line)
-    return changed
+    except subprocess.TimeoutExpired:
+        return None
 
 
-def run(targets: list[str], *, allow_dirty: bool) -> int:
-    if not allow_dirty and _dirty():
-        print(
-            "refusing to run: the working tree has uncommitted changes.\n"
-            "Mutation testing rewrites source files; commit or stash first, or pass "
-            "--allow-dirty if you have your own backup.",
-            file=sys.stderr,
-        )
-        return 2
+#: pytest exit statuses: 0 everything passed, 1 some test failed. Anything else
+#: (interrupted, internal error, usage error, nothing collected) is not a verdict.
+PASSED, TESTS_FAILED = 0, 1
 
+
+def run(targets: list[str]) -> int:
     survivors: list[str] = []
     equivalents: list[tuple[str, str]] = []
     total = 0
-    with tempfile.TemporaryDirectory() as tmp:
-        backup_dir = Path(tmp)
+    with tempfile.TemporaryDirectory(prefix="sts-mutate-") as tmp:
+        work = Path(tmp)
+        _copy_project(work)
+
         for target in targets:
             mutations = MUTATIONS[target]
             tests = TEST_PATHS[target]
             print(f"\n=== {target} ({len(mutations)} mutations) ===", flush=True)
 
-            touched = {m.path for m in mutations}
-            for rel in touched:
-                shutil.copy2(ROOT / rel, backup_dir / Path(rel).name)
+            baseline = _pytest(work, tests)
+            if baseline is None or baseline.returncode != PASSED:
+                print(
+                    "  the unmutated tests do not pass, so no mutation result would mean "
+                    "anything:\n" + (baseline.stdout[-1500:] if baseline else "  (timed out)"),
+                    file=sys.stderr,
+                )
+                return 2
 
             for mutation in mutations:
                 total += 1
-                source_path = ROOT / mutation.path
-                original = (backup_dir / Path(mutation.path).name).read_text(encoding="utf-8")
+                source_path = work / mutation.path
+                original = source_path.read_text(encoding="utf-8")
                 if mutation.old not in original:
                     print(
-                        f"  {mutation.name:28} STRING NOT FOUND - mutation is stale",
+                        f"  {mutation.name:34} STRING NOT FOUND - mutation is stale",
                         flush=True,
                     )
                     survivors.append(f"{target}/{mutation.name} (stale)")
                     continue
+
                 source_path.write_text(
                     original.replace(mutation.old, mutation.new, 1), encoding="utf-8"
                 )
                 try:
-                    proc = subprocess.run(  # noqa: S603 - fixed argv from this file only
-                        [
-                            str(PYTHON),
-                            "-m",
-                            "pytest",
-                            *tests,
-                            "-q",
-                            "-p",
-                            "no:cacheprovider",
-                            f"--timeout={RUN_TIMEOUT_SECONDS // 2}",
-                        ],
-                        cwd=ROOT,
-                        capture_output=True,
-                        text=True,
-                        check=False,
-                        timeout=RUN_TIMEOUT_SECONDS,
-                    )
-                except subprocess.TimeoutExpired:
-                    print(f"  {mutation.name:28} TIMED OUT after {RUN_TIMEOUT_SECONDS}s")
-                    survivors.append(f"{target}/{mutation.name} (timeout)")
+                    proc = _pytest(work, tests)
+                finally:
                     source_path.write_text(original, encoding="utf-8")
+
+                if proc is None:
+                    print(f"  {mutation.name:34} TIMED OUT after {RUN_TIMEOUT_SECONDS}s")
+                    survivors.append(f"{target}/{mutation.name} (timeout)")
                     continue
-                failed = sum(1 for line in proc.stdout.splitlines() if line.startswith("FAILED"))
-                if failed:
+                if proc.returncode not in (PASSED, TESTS_FAILED):
+                    print(
+                        f"  {mutation.name:34} BROKEN RUN (pytest exit {proc.returncode})",
+                        flush=True,
+                    )
+                    survivors.append(f"{target}/{mutation.name} (broken run)")
+                    continue
+
+                failed = sum(
+                    1 for line in proc.stdout.splitlines() if line.startswith(("FAILED", "ERROR"))
+                )
+                if proc.returncode == TESTS_FAILED:
                     status = f"{failed} killed"
                 elif mutation.equivalent:
                     status = "equivalent (documented)"
+                    equivalents.append((f"{target}/{mutation.name}", mutation.equivalent))
                 else:
                     status = "SURVIVED"
-                print(f"  {mutation.name:28} {status}", flush=True)
-                if not failed:
-                    if mutation.equivalent:
-                        equivalents.append((f"{target}/{mutation.name}", mutation.equivalent))
-                    else:
-                        survivors.append(f"{target}/{mutation.name}")
-                source_path.write_text(original, encoding="utf-8")
-
-            for rel in touched:
-                shutil.copy2(backup_dir / Path(rel).name, ROOT / rel)
+                    survivors.append(f"{target}/{mutation.name}")
+                print(f"  {mutation.name:34} {status}", flush=True)
 
     killed = total - len(survivors) - len(equivalents)
     print(f"\n{killed}/{total} mutations killed, {len(equivalents)} equivalent")
@@ -549,11 +552,10 @@ def run(targets: list[str], *, allow_dirty: bool) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run mutation tests.")
+    parser = argparse.ArgumentParser(description="Run mutation tests on a copy of the project.")
     parser.add_argument("targets", nargs="*", choices=list(MUTATIONS), default=None)
-    parser.add_argument("--allow-dirty", action="store_true")
     args = parser.parse_args()
-    return run(args.targets or list(MUTATIONS), allow_dirty=args.allow_dirty)
+    return run(args.targets or list(MUTATIONS))
 
 
 if __name__ == "__main__":
