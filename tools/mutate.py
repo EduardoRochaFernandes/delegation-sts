@@ -64,6 +64,37 @@ MUTATIONS: dict[str, list[Mutation]] = {
     "verifier": [
         Mutation("trust-anchor-required", VERIFIER, "    if not trusted_keys:", "    if False:"),
         Mutation(
+            "bundle-names-its-newest-record",
+            VERIFIER,
+            '    if bundle.get("subject_jti") != hops[-1].get("jti"):',
+            "    if False:",
+        ),
+        Mutation(
+            "root-has-no-actor",
+            VERIFIER,
+            '    if root.get("act"):',
+            "    if False:",
+        ),
+        Mutation(
+            "record-times-usable",
+            VERIFIER,
+            "        if issued is None or expires is None or expires <= issued:",
+            "        if False:",
+        ),
+        Mutation(
+            "record-does-not-outlive-parent",
+            VERIFIER,
+            "        if previous_issued is not None and (issued < previous_issued or"
+            " expires > previous_expires):",
+            "        if False:",
+        ),
+        Mutation(
+            "record-scope-is-a-list-of-strings",
+            VERIFIER,
+            "        if _scope_of(hop) is None:",
+            "        if False:",
+        ),
+        Mutation(
             "bundle-keys-not-trusted",
             VERIFIER,
             "        _verify(bundle, trusted_keys, expected_issuer, as_of, result)",
@@ -372,7 +403,11 @@ MUTATIONS: dict[str, list[Mutation]] = {
 }
 
 TEST_PATHS: dict[str, list[str]] = {
-    "verifier": ["tests/unit/test_verifier.py", "tests/unit/test_verifier_checks.py"],
+    "verifier": [
+        "tests/unit/test_verifier.py",
+        "tests/unit/test_verifier_checks.py",
+        "tests/negative/test_properties.py",
+    ],
     "delegation": ["tests/negative/test_hop_proof.py", "tests/unit/test_verifier.py"],
     "exchange": [
         "tests/negative/test_hop_proof.py",

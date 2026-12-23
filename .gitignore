@@ -15,3 +15,4 @@ keys/
 *.egg-info/
 build/
 dist/
+.hypothesis/

@@ -22,6 +22,16 @@ bundle's own ``client_keys`` are never used to verify anything; they are compare
 against the trusted set and any difference is reported, which is itself a useful
 signal.
 
+What a PASS does not establish
+------------------------------
+A delegator signs four things: who it delegates to, over which subject, with
+which scope ceiling, and after which earlier hops. A PASS proves those, hop by
+hop. Everything else in a bundle is the server's own record and is checked only
+for consistency: each token's audience, its issue and expiry times, whether it
+was revoked, the identifier of the newest token, and the scope of the first
+token, which no delegation produced. Someone who can rewrite a bundle can
+change those without detection. The output says so every time.
+
 Time, for an audit that happens later
 -------------------------------------
 Delegation assertions live at most five minutes. An audit happens afterwards, so
@@ -118,8 +128,8 @@ class _HopFail(Exception):
         self.error = error
 
 
-def _trusted_key(trusted_keys: dict[str, Any], client_id: str, kid: str):
-    entry = trusted_keys.get(client_id)
+def _trusted_key(trusted_keys: dict[str, Any], client_id: Any, kid: str):
+    entry = trusted_keys.get(client_id) if isinstance(client_id, str) else None
     if not entry:
         return None
     try:
@@ -129,6 +139,16 @@ def _trusted_key(trusted_keys: dict[str, Any], client_id: str, kid: str):
     except Exception:  # noqa: BLE001 - a malformed trusted set is a usage error
         return None
     return None
+
+
+def _scope_of(record: dict[str, Any]) -> set[str] | None:
+    """A record's scope as a set, or ``None`` if it is not a list of strings."""
+    scope = record.get("scope")
+    if scope is None:
+        return set()
+    if not isinstance(scope, list) or not all(isinstance(item, str) for item in scope):
+        return None
+    return set(scope)
 
 
 def _parse_time(value: Any) -> datetime | None:
@@ -182,7 +202,8 @@ def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
         raise _Stop
 
     # The bundle's own keys are never trusted, but a mismatch is worth saying.
-    for client_id, entry in (bundle.get("client_keys") or {}).items():
+    bundle_keys = bundle.get("client_keys")
+    for client_id, entry in (bundle_keys if isinstance(bundle_keys, dict) else {}).items():
         trusted = trusted_keys.get(client_id)
         if trusted is None:
             result.warnings.append(
@@ -193,9 +214,26 @@ def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
                 f"bundle's keys for {client_id!r} differ from the trusted set (ignored)"
             )
 
-    hops = list(reversed(bundle.get("hops") or []))  # oldest first
-    if not hops:
+    recorded = bundle.get("hops")
+    if not isinstance(recorded, list) or not recorded:
         result.fail("bundle contains no hops")
+        raise _Stop
+    if not all(isinstance(hop, dict) for hop in recorded):
+        result.fail("bundle hops are not objects")
+        raise _Stop
+    hops = list(reversed(recorded))  # oldest first
+    for hop in hops:
+        if _scope_of(hop) is None:
+            result.fail(f"record {hop.get('jti')!r} has a scope that is not a list of strings")
+            raise _Stop
+
+    # The bundle says which token it is about; that must be its newest record,
+    # or a bundle for one chain could be passed off as evidence for another.
+    if bundle.get("subject_jti") != hops[-1].get("jti"):
+        result.fail(
+            f"bundle says it concerns {bundle.get('subject_jti')!r}, but its newest record "
+            f"is {hops[-1].get('jti')!r}"
+        )
         raise _Stop
 
     root = hops[0]
@@ -205,9 +243,30 @@ def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
     if root.get("parent_jti"):
         result.fail(f"root token {root.get('jti')} claims a parent")
         raise _Stop
+    if root.get("act"):
+        result.fail(f"root token {root.get('jti')} names an actor, but nothing was delegated yet")
+        raise _Stop
+
+    # The times on the records are the server's word; no delegator signed them.
+    # They are still checked for consistency, so that a record cannot be left
+    # without a usable time (which would switch a later check off) or claim to
+    # outlive the token it was derived from.
+    previous_issued = previous_expires = None
+    for hop in hops:
+        issued, expires = _parse_time(hop.get("issued_at")), _parse_time(hop.get("expires_at"))
+        if issued is None or expires is None or expires <= issued:
+            result.fail(f"record {hop.get('jti')} has no usable issued_at/expires_at")
+            raise _Stop
+        if previous_issued is not None and (issued < previous_issued or expires > previous_expires):
+            result.fail(
+                f"record {hop.get('jti')} claims to precede, or to outlive, the token it was "
+                "derived from"
+            )
+            raise _Stop
+        previous_issued, previous_expires = issued, expires
 
     previous_hash: str | None = None
-    previous_scope: set[str] = set(root.get("scope") or [])
+    previous_scope: set[str] = _scope_of(root) or set()
     subject = root.get("subject")
     expected_delegator = root.get("client_id")
     previous_jti = root.get("jti")
@@ -345,15 +404,17 @@ def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
                     "lifetime too long",
                 )
 
+            # Never skipped: every record was shown above to carry a usable time.
             reference = as_of or _parse_time(hop.get("issued_at"))
-            if reference is not None:
-                stamp = reference.timestamp()
-                if not (iat <= stamp <= exp):
-                    raise _HopFail(
-                        f"assertion was not valid at {reference.isoformat()} "
-                        f"(valid {int(iat)}..{int(exp)})",
-                        "not valid at that time",
-                    )
+            if reference is None:
+                raise _HopFail("no time to check the assertion against", "bad times")
+            stamp = reference.timestamp()
+            if not (iat <= stamp <= exp):
+                raise _HopFail(
+                    f"assertion was not valid at {reference.isoformat()} "
+                    f"(valid {int(iat)}..{int(exp)})",
+                    "not valid at that time",
+                )
 
             # `or` would be wrong here: max_depth=0 is falsy, so `x or DEFAULT`
             # silently turned "no further hops" into the maximum. Same trap as
@@ -382,8 +443,11 @@ def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
                     "chain hash mismatch",
                 )
 
-            granted = set(str(grant.get("scope") or "").split())
-            token_scope = set(hop.get("scope") or [])
+            granted_raw = grant.get("scope")
+            if not isinstance(granted_raw, str):
+                raise _HopFail("assertion's granted scope is not a string", "bad grant")
+            granted = set(granted_raw.split())
+            token_scope = _scope_of(hop) or set()
             if not token_scope <= granted:
                 raise _HopFail(
                     f"token carries scope {sorted(token_scope)} beyond the {sorted(granted)} "
@@ -453,6 +517,10 @@ def _render(result: Result, bundle: dict[str, Any]) -> str:
     if result.ok:
         lines.append("PASS - every hop is signed, with a key you supplied, by the party that")
         lines.append("       had to authorise it; every link recomputes; scope never widens.")
+        lines.append("")
+        lines.append("       Taken on the server's word, because no delegator signs them:")
+        lines.append("       each token's audience and times, whether it was revoked, and")
+        lines.append("       the scope of the first token.")
     else:
         lines.append("FAIL")
         for failure in result.failures:

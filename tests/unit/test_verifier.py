@@ -309,7 +309,7 @@ def test_a_bundle_forged_from_scratch_does_not_verify(chain, proving_settings) -
                 "chain_hash": _link_hash(None, hop),
                 "assertion": hop,
                 "issued_at": now.isoformat(),
-                "expires_at": now.isoformat(),
+                "expires_at": (now + timedelta(seconds=300)).isoformat(),
                 "revoked_at": None,
             },
             {
@@ -323,7 +323,7 @@ def test_a_bundle_forged_from_scratch_does_not_verify(chain, proving_settings) -
                 "chain_hash": None,
                 "assertion": None,
                 "issued_at": now.isoformat(),
-                "expires_at": now.isoformat(),
+                "expires_at": (now + timedelta(seconds=300)).isoformat(),
                 "revoked_at": None,
             },
         ],
@@ -416,6 +416,7 @@ def test_an_assertion_with_an_impossible_lifetime_is_refused(chain, proving_sett
         agent.private_key,
     )
     bundle["hops"][-1]["client_id"] = "agent"
+    bundle["subject_jti"] = "h1"
     bundle["hops"] = [
         {
             "jti": "h1",
@@ -428,7 +429,7 @@ def test_an_assertion_with_an_impossible_lifetime_is_refused(chain, proving_sett
             "chain_hash": _link_hash(None, overlong),
             "assertion": overlong,
             "issued_at": now.isoformat(),
-            "expires_at": now.isoformat(),
+            "expires_at": (now + timedelta(seconds=300)).isoformat(),
             "revoked_at": None,
         },
         {
@@ -442,7 +443,7 @@ def test_an_assertion_with_an_impossible_lifetime_is_refused(chain, proving_sett
             "chain_hash": None,
             "assertion": None,
             "issued_at": now.isoformat(),
-            "expires_at": now.isoformat(),
+            "expires_at": (now + timedelta(seconds=300)).isoformat(),
             "revoked_at": None,
         },
     ]
