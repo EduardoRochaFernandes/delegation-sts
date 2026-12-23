@@ -93,10 +93,11 @@ rule, build the fixture so that *only* that rule can make it pass.
 
 ### What the harness can and cannot tell you
 
-`tools/mutate.py` reports three outcomes per protection:
+`tools/mutate.py` reports four outcomes per protection. At the end of Phase 5:
+55 mutations, 49 killed, 6 equivalent, none surviving.
 
-- **killed** — at least one test fails when the check is removed. The protection
-  is tested.
+- **killed** — a test fails when the check is removed, and the harness names it.
+  The protection is tested.
 - **equivalent** — removing the check alone cannot change any outcome, because
   another check covers it. Six are labelled, each with the reason, and each
   demonstrated rather than assumed. A wrongly labelled equivalent is an untested

@@ -4,8 +4,8 @@
     .venv/Scripts/python.exe tools/mutate.py delegation exchange
 
 For each named target it applies every registered mutation in turn, runs the
-chosen tests, and reports how many failed. A mutation that fails **nothing** is a
-protection with no test behind it.
+chosen tests until the first failure, and names the test that noticed. A mutation
+that fails **nothing** is a protection with no test behind it.
 
 Three rules this harness enforces, each learned the hard way:
 
@@ -452,6 +452,10 @@ def _pytest(workdir: Path, tests: list[str]) -> subprocess.CompletedProcess[str]
                 "pytest",
                 *tests,
                 "-q",
+                # One failing test is the whole answer. Without this a killed
+                # mutation keeps running, and Hypothesis spends a minute
+                # shrinking each counter-example nobody will read.
+                "-x",
                 "-p",
                 "no:cacheprovider",
                 f"--timeout={RUN_TIMEOUT_SECONDS // 2}",
@@ -525,11 +529,16 @@ def run(targets: list[str]) -> int:
                     survivors.append(f"{target}/{mutation.name} (broken run)")
                     continue
 
-                failed = sum(
-                    1 for line in proc.stdout.splitlines() if line.startswith(("FAILED", "ERROR"))
-                )
                 if proc.returncode == TESTS_FAILED:
-                    status = f"{failed} killed"
+                    first = next(
+                        (
+                            line.split("::", 1)[1].split(" ", 1)[0]
+                            for line in proc.stdout.splitlines()
+                            if line.startswith(("FAILED", "ERROR")) and "::" in line
+                        ),
+                        "",
+                    )
+                    status = f"killed by {first}" if first else "killed"
                 elif mutation.equivalent:
                     status = "equivalent (documented)"
                     equivalents.append((f"{target}/{mutation.name}", mutation.equivalent))
