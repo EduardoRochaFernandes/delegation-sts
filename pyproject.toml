@@ -1,6 +1,10 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "delegation-sts"
-version = "0.1.0"
+version = "0.5.0"
 description = "A Security Token Service for non-human identities, with a verifiable delegation chain."
 requires-python = ">=3.12"
 dependencies = [
@@ -8,8 +12,11 @@ dependencies = [
     "uvicorn[standard]>=0.32",
     "cryptography>=44",
     "joserfc>=1.0",
-    "sqlalchemy>=2.0",
     "pydantic-settings>=2.6",
+    # The offline verifier deliberately uses a different JOSE library from the
+    # server, so a shared bug cannot cancel itself out. It is a shipped package,
+    # so this is a runtime dependency, not a development one.
+    "pyjwt[crypto]>=2.10",
     # Required by FastAPI to parse application/x-www-form-urlencoded bodies,
     # which is how RFC 6749 s3.2 says token endpoint requests arrive.
     "python-multipart>=0.0.20",
@@ -17,17 +24,19 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
-    # The offline verifier deliberately uses a different JOSE library from the
-    # server, so a shared bug cannot cancel itself out.
-    "pyjwt[crypto]>=2.10",
     "pytest>=8.3",
     # Bounds a hung test so a mutation run cannot stall the whole battery.
     "pytest-timeout>=2.3",
-    "pytest-asyncio>=0.24",
     "httpx>=0.28",
     "hypothesis>=6.120",
     "ruff>=0.8",
 ]
+
+# Only the server and the verifier are installable packages. Without this,
+# setuptools sees sts/, verifier/, demo/, tools/, tests/ and docs/ side by side
+# and refuses to build - which made `pip install -e .` fail on a fresh clone.
+[tool.setuptools.packages.find]
+include = ["sts*", "verifier*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -36,7 +45,6 @@ pythonpath = ["."]
 # indefinitely in the threaded tests; without a default timeout that takes the
 # whole gate down and gives no clue which test it was.
 addopts = "-q --strict-markers --timeout=120 --timeout-method=thread"
-asyncio_default_fixture_loop_scope = "function"
 markers = [
     "negative: asserts the server correctly REJECTS something",
     "interop: validates against a third-party library or implementation",
