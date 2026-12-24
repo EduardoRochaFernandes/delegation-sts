@@ -18,6 +18,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from demo.parties import R1, R2, R3, Party, claims_of
+from demo.resource_server import Refused, check_request
 from sts.app import create_app
 from sts.clients import ClientRegistry
 from sts.config import TOKEN_EXCHANGE_GRANT, Settings
@@ -46,6 +47,7 @@ def main() -> int:
                     "kind": "agent",
                     "allowed_scopes": ["inventory.read", "inventory.write"],
                     "max_delegation_depth": 0,
+                    "dpop_bound_access_tokens": True,
                     "jwks": [agent.public_jwk()],
                 },
                 "frontend": {
@@ -54,6 +56,7 @@ def main() -> int:
                     "allowed_scopes": ["inventory.read", "inventory.write"],
                     "max_delegation_depth": 4,
                     "serves_audiences": [R1],
+                    "dpop_bound_access_tokens": True,
                     "jwks": [frontend.public_jwk()],
                 },
                 "backend": {
@@ -62,6 +65,7 @@ def main() -> int:
                     "allowed_scopes": ["inventory.read"],
                     "max_delegation_depth": 4,
                     "serves_audiences": [R2],
+                    "dpop_bound_access_tokens": True,
                     "jwks": [backend.public_jwk()],
                 },
             }
@@ -85,7 +89,7 @@ def main() -> int:
 
     print("\n2. The agent obtains a token for the inventory API.")
     body = agent.auth(settings) | {"grant_type": "client_credentials", "resource": R1}
-    t1 = http.post("/token", data=body).json()["access_token"]
+    t1 = http.post("/token", data=body, headers=agent.dpop(settings)).json()["access_token"]
     c1 = claims_of(t1)
     print(f"     sub={c1['sub']}  act={c1.get('act')}  scope={c1.get('scope')}")
 
@@ -96,7 +100,7 @@ def main() -> int:
         "subject_token_type": ACCESS_TOKEN_TYPE,
         "resource": R2,
     }
-    r = http.post("/token", data=body)
+    r = http.post("/token", data=body, headers=frontend.dpop(settings))
     print(f"     -> {r.status_code} {r.json().get('error')}")
 
     print("\n4. The agent signs a delegation to the inventory API, which presents it.")
@@ -118,7 +122,7 @@ def main() -> int:
         "resource": R2,
         "delegation_assertion": hop1,
     }
-    t2 = http.post("/token", data=body).json()["access_token"]
+    t2 = http.post("/token", data=body, headers=frontend.dpop(settings)).json()["access_token"]
     c2 = claims_of(t2)
     print(f"     sub={c2['sub']}  act={c2['act']}  chain_hash={c2['chain_hash'][:20]}...")
 
@@ -139,7 +143,7 @@ def main() -> int:
         "resource": R3,
         "delegation_assertion": hop2,
     }
-    t3 = http.post("/token", data=body).json()["access_token"]
+    t3 = http.post("/token", data=body, headers=backend.dpop(settings)).json()["access_token"]
     c3 = claims_of(t3)
     print(f"     sub={c3['sub']}  act={json.dumps(c3['act'])}")
 
@@ -273,7 +277,38 @@ def main() -> int:
     for failure in noticed.failures:
         print(f"     {failure}")
 
-    print("\n11. What this does NOT prove:")
+    print("\n11. The newest token, used at the billing service (RFC 9449):")
+    url = f"{R3}/invoices"
+    seen: set[str] = set()
+
+    def attempt(authorization: str, dpop: str | None) -> str:
+        try:
+            check_request(
+                authorization=authorization,
+                dpop=dpop,
+                method="GET",
+                url=url,
+                service_keys=server_keys,
+                issuer=settings.issuer,
+                audience=R3,
+                seen_proofs=seen,
+            )
+        except Refused as refused:
+            return f"refused - {refused.reason}"
+        return "let in"
+
+    thief = Party("someone-who-copied-the-token")
+    holder = attempt(f"DPoP {t3}", backend.proof("GET", url, token=t3))
+    as_bearer = attempt(f"Bearer {t3}", None)
+    other_key = attempt(f"DPoP {t3}", thief.proof("GET", url, token=t3))
+    print(f"     by the backend, with a proof from its key     => {holder}")
+    print(f"     a copy, sent as a bearer token                => {as_bearer}")
+    print(f"     a copy, with a proof from somebody else's key => {other_key}")
+    sender_constrained = (
+        holder == "let in" and as_bearer.startswith("refused") and other_key.startswith("refused")
+    )
+
+    print("\n12. What this does NOT prove:")
     print("     What any of these tokens was used for, or whether one was revoked:")
     print("     nobody signs that. And the service's key is the service: whoever holds")
     print("     it can sign a token for any chain the delegators' signatures allow.")
@@ -289,6 +324,7 @@ def main() -> int:
             and not bad.ok
             and not forged_result.ok
             and not readdressed.ok
+            and sender_constrained
             and unnoticed.ok
             and not noticed.ok
         )

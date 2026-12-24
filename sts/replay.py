@@ -67,6 +67,9 @@ class JtiCache:
         self._max_per_client = min(max_entries_per_client, max_entries)
         self._seen: dict[tuple[str, str], datetime] = {}
         self._per_client: dict[str, int] = defaultdict(int)
+        #: Who an entry is counted against, where that is not the first half of
+        #: its key. See ``claim(charge_to=...)``.
+        self._charged: dict[tuple[str, str], str] = {}
         self._lock = threading.Lock()
 
     def __len__(self) -> int:
@@ -95,13 +98,17 @@ class JtiCache:
         stale = [key for key, retain_until in self._seen.items() if retain_until <= now]
         for key in stale:
             del self._seen[key]
-            client_id = key[0]
-            remaining = self._per_client.get(client_id, 1) - 1
-            if remaining > 0:
-                self._per_client[client_id] = remaining
-            else:
-                self._per_client.pop(client_id, None)
+            self._uncount_locked(key)
         return len(stale)
+
+    def _uncount_locked(self, key: tuple[str, str]) -> None:
+        """Give back the quota an entry was holding."""
+        owner = self._charged.pop(key, key[0])
+        remaining = self._per_client.get(owner, 1) - 1
+        if remaining > 0:
+            self._per_client[owner] = remaining
+        else:
+            self._per_client.pop(owner, None)
 
     def claim(
         self,
@@ -109,8 +116,18 @@ class JtiCache:
         jti: str,
         retain_until: datetime,
         now: datetime | None = None,
+        *,
+        charge_to: str | None = None,
     ) -> bool:
         """Record a ``jti``, or report that it is already in use.
+
+        ``charge_to`` separates the two things ``client_id`` otherwise does at
+        once. Uniqueness is always within ``client_id``; the quota is counted
+        against ``charge_to`` when it is given. A DPoP proof has to be unique
+        for the whole server, so it is claimed in one shared namespace, and it
+        has to cost the client that sent it, so it is charged to that client:
+        neither a namespace per client (one client's spent proof would work for
+        another) nor one shared quota (one client could use it all up).
 
         ``retain_until`` must be the last instant at which the assertion would
         still be accepted -- that is ``exp + clock_skew``, not ``exp``.
@@ -127,6 +144,7 @@ class JtiCache:
         retain_until = _require_aware(retain_until, "retain_until")
 
         key = (client_id, jti)
+        owner = charge_to or client_id
         with self._lock:
             existing = self._seen.get(key)
             if existing is not None:
@@ -134,21 +152,17 @@ class JtiCache:
                     return False
                 # The retention window has closed; this jti may be used again.
                 del self._seen[key]
-                remaining = self._per_client.get(client_id, 1) - 1
-                if remaining > 0:
-                    self._per_client[client_id] = remaining
-                else:
-                    self._per_client.pop(client_id, None)
+                self._uncount_locked(key)
 
             if (
                 len(self._seen) >= self._max_entries
-                or self._per_client.get(client_id, 0) >= self._max_per_client
+                or self._per_client.get(owner, 0) >= self._max_per_client
             ):
                 self._purge_locked(now)
 
-            if self._per_client.get(client_id, 0) >= self._max_per_client:
+            if self._per_client.get(owner, 0) >= self._max_per_client:
                 raise ReplayCacheFull(
-                    f"client {client_id!r} holds {self._per_client.get(client_id, 0)} "
+                    f"client {owner!r} holds {self._per_client.get(owner, 0)} "
                     f"unexpired assertions (per-client limit {self._max_per_client}); "
                     "refusing to authenticate without replay protection"
                 )
@@ -160,7 +174,9 @@ class JtiCache:
                 )
 
             self._seen[key] = retain_until
-            self._per_client[client_id] = self._per_client.get(client_id, 0) + 1
+            if owner != client_id:
+                self._charged[key] = owner
+            self._per_client[owner] = self._per_client.get(owner, 0) + 1
             return True
 
     def release(self, client_id: str, jti: str) -> None:
@@ -169,11 +185,7 @@ class JtiCache:
         never reachable from anything a client chooses."""
         with self._lock:
             if self._seen.pop((client_id, jti), None) is not None:
-                remaining = self._per_client.get(client_id, 1) - 1
-                if remaining > 0:
-                    self._per_client[client_id] = remaining
-                else:
-                    self._per_client.pop(client_id, None)
+                self._uncount_locked((client_id, jti))
 
 
 def _require_aware(value: datetime | None, label: str = "now") -> datetime:

@@ -33,6 +33,7 @@ from .clientauth import authenticate_client
 from .clients import Client, ClientRegistry
 from .config import TOKEN_EXCHANGE_GRANT, Settings
 from .delegation import AssertionStore, release_delegation_assertion
+from .dpop import DPOP_TOKEN_TYPE, InvalidDPoPProof, consume_dpop_proof, verify_dpop_proof
 from .errors import (
     InvalidRequest,
     InvalidTarget,
@@ -433,6 +434,27 @@ def create_app(
         client = _authenticate(request, client_assertion, client_assertion_type, client_id)
         _maintain_keys()
 
+        # A DPoP proof, if the request carries one (RFC 9449 s5). Looked at only
+        # for a caller that has authenticated, so that nobody else can make the
+        # server verify signatures or remember identifiers.
+        now = datetime.now(UTC)
+        proof = verify_dpop_proof(
+            header_values=request.headers.getlist("dpop"),
+            method=request.method,
+            endpoint=settings.token_endpoint,
+            settings=settings,
+            now=now,
+        )
+        if proof is None and (settings.require_dpop or client.dpop_bound_access_tokens):
+            # s5.2: "MUST reject token requests from the client that do not
+            # contain the DPoP header".
+            raise InvalidDPoPProof("dpop_proof_required")
+        if proof is not None:
+            consume_dpop_proof(
+                proof, client_id=client.client_id, jti_cache=jti_cache, settings=settings, now=now
+            )
+        dpop_jkt = proof.jkt if proof is not None else None
+
         if grant_type == TOKEN_EXCHANGE_GRANT:
             return _exchange(
                 actor=client,
@@ -445,6 +467,7 @@ def create_app(
                 resource=resource,
                 audience=audience,
                 delegation_assertion=delegation_assertion,
+                dpop_jkt=dpop_jkt,
             )
 
         if grant_type != CLIENT_CREDENTIALS_GRANT:
@@ -463,18 +486,22 @@ def create_app(
             client=client,
             scope=granted,
             audience=audience,
+            dpop_jkt=dpop_jkt,
         )
         audit.info(
-            "token_issued client_id=%s jti=%s aud=%s scope=%s",
+            "token_issued client_id=%s jti=%s aud=%s scope=%s bound=%s",
             record.client_id,
             record.jti,
             record.audience,
             " ".join(sorted(record.scope)),
+            record.dpop_jkt or "-",
         )
 
         body: dict[str, object] = {
             "access_token": access_token,
-            "token_type": "Bearer",
+            # RFC 9449 s5: DPoP "MUST be included ... to signal to the client that
+            # the access token was bound to its DPoP key".
+            "token_type": DPOP_TOKEN_TYPE if record.dpop_jkt else "Bearer",
             "expires_in": settings.access_token_ttl_seconds,
         }
         if record.scope:
@@ -494,6 +521,7 @@ def create_app(
         resource: str | None,
         audience: str | None,
         delegation_assertion: str | None = None,
+        dpop_jkt: str | None = None,
     ) -> JSONResponse:
         """RFC 8693 token exchange, delegation only."""
         now = datetime.now(UTC)
@@ -515,6 +543,7 @@ def create_app(
             delegation_assertion=delegation_assertion,
             jti_cache=jti_cache,
             assertion_store=assertion_store,
+            dpop_jkt=dpop_jkt,
         )
         # From here the delegator's single-use assertion has been spent. If the
         # token cannot be issued after all - a store or a quota is full - the
@@ -549,6 +578,7 @@ def create_app(
                 chain_hash=request.chain_hash,
                 depth_limit=request.depth_limit,
                 resource_limit=request.resource_limit,
+                dpop_jkt=dpop_jkt,
                 now=now,
             )
         except OAuthError:
@@ -558,7 +588,8 @@ def create_app(
                     assertion_store.discard(request.chain_hash)
             raise
         audit.info(
-            "token_exchanged actor=%s subject=%s jti=%s from_jti=%s depth=%d aud=%s scope=%s",
+            "token_exchanged actor=%s subject=%s jti=%s from_jti=%s depth=%d aud=%s scope=%s "
+            "bound=%s",
             record.client_id,
             record.subject,
             record.jti,
@@ -566,6 +597,7 @@ def create_app(
             request.depth,
             record.audience,
             " ".join(sorted(record.scope)),
+            record.dpop_jkt or "-",
         )
         if record.chain_hash:
             audit.info(
@@ -579,7 +611,7 @@ def create_app(
             "access_token": access_token,
             # RFC 8693 §2.2.1 makes issued_token_type REQUIRED.
             "issued_token_type": ACCESS_TOKEN_TYPE,
-            "token_type": "Bearer",
+            "token_type": DPOP_TOKEN_TYPE if record.dpop_jkt else "Bearer",
             "expires_in": max(0, int((record.expires_at - now).total_seconds())),
         }
         if record.scope:

@@ -55,6 +55,48 @@ class RegisteredClient:
             self.private_key = RSAKey.generate_key(2048, auto_kid=True)
         else:  # pragma: no cover - guards a typo in a test
             raise ValueError(f"unsupported test alg {alg!r}")
+        #: The key this client makes DPoP proofs with (RFC 9449). Its own choice,
+        #: and deliberately not the one it authenticates with.
+        self.dpop_key: ECKey | RSAKey = (
+            ECKey.generate_key("P-256") if alg == "ES256" else RSAKey.generate_key(2048)
+        )
+
+    @property
+    def dpop_jkt(self) -> str:
+        return self.dpop_key.thumbprint()
+
+    def dpop_proof(
+        self,
+        settings: Settings,
+        *,
+        claims: dict[str, Any] | None = None,
+        header: dict[str, Any] | None = None,
+        key: ECKey | RSAKey | None = None,
+        now: datetime | None = None,
+    ) -> str:
+        """A DPoP proof for ``POST`` to the token endpoint.
+
+        Every header member and claim is overridable, and ``OMIT`` removes one,
+        so a negative test can be wrong in exactly one way. ``key`` signs with a
+        different key from the one in the header.
+        """
+        now = now or datetime.now(UTC)
+        payload: dict[str, Any] = {
+            "jti": str(uuid.uuid4()),
+            "htm": "POST",
+            "htu": settings.token_endpoint,
+            "iat": int(now.timestamp()),
+        }
+        payload.update(claims or {})
+        payload = {k: v for k, v in payload.items() if v is not OMIT}
+        head: dict[str, Any] = {
+            "typ": "dpop+jwt",
+            "alg": self.alg,
+            "jwk": self.dpop_key.as_dict(private=False),
+        }
+        head.update(header or {})
+        head = {k: v for k, v in head.items() if v is not OMIT}
+        return jwt.encode(head, payload, key or self.dpop_key)
 
     @property
     def kid(self) -> str:

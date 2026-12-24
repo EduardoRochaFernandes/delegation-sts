@@ -64,6 +64,8 @@ DELEGATION = "sts/delegation.py"
 EXCHANGE = "sts/exchange.py"
 APP = "sts/app.py"
 CLIENTS = "sts/clients.py"
+DPOP = "sts/dpop.py"
+RESOURCE_SERVER = "demo/resource_server.py"
 
 MUTATIONS: dict[str, list[Mutation]] = {
     "verifier": [
@@ -567,6 +569,36 @@ MUTATIONS: dict[str, list[Mutation]] = {
             "    return datetime(day.year, day.month, day.day, tzinfo=UTC)",
         ),
         Mutation(
+            "a-binding-is-not-dropped-down-a-chain",
+            VERIFIER,
+            '            if previous_bound and not hop.get("cnf_jkt"):',
+            "            if False:",
+        ),
+        Mutation(
+            "a-record-binding-is-a-thumbprint",
+            VERIFIER,
+            '_THUMBPRINT = re.compile(r"[A-Za-z0-9_-]{43}")',
+            '_THUMBPRINT = re.compile(r".+", re.DOTALL)',
+        ),
+        Mutation(
+            "a-report-line-is-one-line",
+            VERIFIER,
+            '    return "\\n".join(_one_line(line) for line in lines)',
+            '    return "\\n".join(lines)',
+        ),
+        Mutation(
+            "the-signed-binding-is-compared",
+            VERIFIER,
+            '        "cnf_jkt": _confirmation(claims.get("cnf")),',
+            '        "cnf_jkt": None,',
+        ),
+        Mutation(
+            "an-unreadable-binding-is-not-a-bearer-token",
+            VERIFIER,
+            '    return ("not a key thumbprint", repr(cnf))',
+            "    return None",
+        ),
+        Mutation(
             "hash-separator",
             VERIFIER,
             'material = f"{previous}{_HASH_SEPARATOR}{_assertion_digest(assertion_jwt)}"',
@@ -1050,6 +1082,378 @@ MUTATIONS: dict[str, list[Mutation]] = {
             "            or False",
         ),
     ],
+    "dpop": [
+        Mutation(
+            "proof-header-sent-twice",
+            DPOP,
+            "    if len(header_values) > 1:",
+            "    if False:",
+        ),
+        Mutation(
+            "proof-payload-size",
+            DPOP,
+            "    max_payload_length = 2048",
+            "    max_payload_length = 128000",
+        ),
+        Mutation(
+            "proof-header-size",
+            DPOP,
+            "    max_header_length = 4096",
+            "    max_header_length = 512000",
+        ),
+        Mutation(
+            "proof-typ",
+            DPOP,
+            "    if not isinstance(typ, str) or typ.lower() != DPOP_TYP:",
+            "    if False:",
+        ),
+        Mutation(
+            "proof-alg-allowlist",
+            DPOP,
+            "    if not isinstance(alg, str) or alg not in SUPPORTED_SIGNING_ALGS:",
+            "    if not isinstance(alg, str):",
+        ),
+        Mutation(
+            "proof-carries-no-private-key",
+            DPOP,
+            "    if PRIVATE_JWK_MEMBERS & set(jwk):",
+            "    if False:",
+            equivalent="paired with the `key.is_private` check after the key is imported, which "
+            "gives the same refusal with the same reason. This one runs on the JSON, before any "
+            "library is handed the key.",
+        ),
+        Mutation(
+            "proof-key-fits-its-algorithm",
+            DPOP,
+            "    if kty != _KEY_TYPE_FOR_ALG.get(alg):",
+            "    if False:",
+        ),
+        Mutation(
+            "proof-key-curve",
+            DPOP,
+            '        if jwk.get("crv") != "P-256":',
+            "        if False:",
+        ),
+        Mutation(
+            "proof-key-size",
+            DPOP,
+            '        if int.from_bytes(modulus, "big").bit_length() < MIN_RSA_BITS:',
+            "        if False:",
+        ),
+        Mutation(
+            "rsa-size-is-of-the-number-not-its-encoding",
+            DPOP,
+            '        if int.from_bytes(modulus, "big").bit_length() < MIN_RSA_BITS:',
+            "        if len(modulus) * 8 < MIN_RSA_BITS:",
+        ),
+        Mutation(
+            "rsa-numbers-have-no-leading-zero",
+            DPOP,
+            "        if modulus[0] == 0 or exponent[0] == 0:",
+            "        if False:",
+        ),
+        Mutation(
+            "ec-coordinates-are-the-curves-length",
+            DPOP,
+            "        if any(len(_number(jwk, member)) != P256_COORDINATE_BYTES for member"
+            ' in ("x", "y")):',
+            "        if False:",
+        ),
+        Mutation(
+            "key-numbers-are-canonical-base64url",
+            DPOP,
+            '    if base64.urlsafe_b64encode(raw).rstrip(b"=").decode() != value:',
+            "    if False:",
+            equivalent="the JOSE library refuses base64url that is not canonical when it imports "
+            "the key, so such a proof is refused either way, as unreadable. Kept so that one key "
+            "having one thumbprint does not rest on a library being strict.",
+        ),
+        Mutation(
+            "proof-signature",
+            DPOP,
+            "        verified = jwt.decode(proof, key, algorithms=[alg], registry=_PROOFS).claims",
+            "        verified = claims",
+        ),
+        Mutation(
+            "proof-jti",
+            DPOP,
+            "    if not isinstance(jti, str) or not jti or len(jti) > MAX_JTI_LENGTH:",
+            "    if False:",
+        ),
+        Mutation(
+            "proof-method",
+            DPOP,
+            '    if verified.get("htm") != method:',
+            "    if False:",
+        ),
+        Mutation(
+            "proof-address",
+            DPOP,
+            "    if not isinstance(htu, str) or not _same_target(htu, endpoint):",
+            "    if False:",
+        ),
+        Mutation(
+            "proof-address-has-no-user",
+            DPOP,
+            "        if split.username is not None or split.password is not None:",
+            "        if False:",
+        ),
+        Mutation(
+            "proof-address-default-port",
+            DPOP,
+            "        if port == _DEFAULT_PORTS[scheme]:",
+            "        if False:",
+        ),
+        Mutation(
+            "proof-iat-is-a-time",
+            DPOP,
+            "    if isinstance(raw_iat, bool) or not isinstance(raw_iat, (int, float)):",
+            "    if False:",
+        ),
+        Mutation(
+            "proof-not-from-the-future",
+            DPOP,
+            "    if issued_at > now + skew:",
+            "    if False:",
+        ),
+        Mutation(
+            "proof-not-too-old",
+            DPOP,
+            "    if issued_at <= now -"
+            " timedelta(seconds=settings.dpop_proof_max_age_seconds) - skew:",
+            "    if False:",
+        ),
+        Mutation(
+            "proof-forgotten-and-refused-at-the-same-instant",
+            DPOP,
+            "    if issued_at <= now -"
+            " timedelta(seconds=settings.dpop_proof_max_age_seconds) - skew:",
+            "    if issued_at < now -"
+            " timedelta(seconds=settings.dpop_proof_max_age_seconds) - skew:",
+        ),
+        Mutation(
+            "proof-works-once",
+            DPOP,
+            "    if not first_use:",
+            "    if False:",
+        ),
+        Mutation(
+            "proofs-counted-against-the-client",
+            DPOP,
+            "            charge_to=client_id,",
+            "            charge_to=None,",
+        ),
+        Mutation(
+            "proof-is-unique-for-the-whole-server",
+            DPOP,
+            "            DPOP_NAMESPACE,\n            seen,",
+            '            f"dpop:{client_id}",\n            seen,',
+        ),
+        Mutation(
+            "proof-address-has-no-control-characters",
+            DPOP,
+            "    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in claimed):",
+            "    if False:",
+        ),
+        Mutation(
+            "proof-identifier-can-be-written-down",
+            DPOP,
+            '        jti.encode("utf-8")',
+            "        pass",
+        ),
+        Mutation(
+            "proof-required-when-the-client-always-uses-dpop",
+            APP,
+            "        if proof is None and (settings.require_dpop or"
+            " client.dpop_bound_access_tokens):",
+            "        if proof is None and settings.require_dpop:",
+        ),
+        Mutation(
+            "proof-required-when-the-deployment-says-so",
+            APP,
+            "        if proof is None and (settings.require_dpop or"
+            " client.dpop_bound_access_tokens):",
+            "        if proof is None and client.dpop_bound_access_tokens:",
+        ),
+        Mutation(
+            "token-is-bound-to-the-proofs-key",
+            APP,
+            "        dpop_jkt = proof.jkt if proof is not None else None",
+            "        dpop_jkt = None",
+        ),
+        Mutation(
+            "binding-is-written-into-the-token",
+            "sts/tokens.py",
+            '        claims["cnf"] = {"jkt": record_.dpop_jkt}',
+            "        pass",
+        ),
+        Mutation(
+            "introspection-reports-the-binding",
+            "sts/tokens.py",
+            '        | ({"cnf": {"jkt": record_.dpop_jkt}} if record_.dpop_jkt is not None'
+            " else {})",
+            "        | {}",
+        ),
+        Mutation(
+            "introspection-reports-the-token-type",
+            "sts/tokens.py",
+            '            "token_type": "DPoP" if record_.dpop_jkt else "Bearer",',
+            '            "token_type": "Bearer",',
+        ),
+        Mutation(
+            "bound-token-is-not-exchanged-for-a-bearer-one",
+            EXCHANGE,
+            "    if subject.dpop_jkt is not None and dpop_jkt is None:",
+            "    if False:",
+        ),
+        Mutation(
+            "resource-wants-an-access-token",
+            RESOURCE_SERVER,
+            '    if str(header.get("typ", "")).lower() != ACCESS_TOKEN_TYP:',
+            "    if False:",
+        ),
+        Mutation(
+            "resource-checks-the-audience",
+            RESOURCE_SERVER,
+            '                "verify_nbf": False,\n'
+            '                "require": ["iss", "sub", "aud", "exp", "iat", "jti"],',
+            '                "verify_nbf": False,\n'
+            '                "verify_aud": False,\n'
+            '                "require": ["iss", "sub", "aud", "exp", "iat", "jti"],',
+        ),
+        Mutation(
+            "resource-checks-the-issuer",
+            RESOURCE_SERVER,
+            '                "verify_nbf": False,\n'
+            '                "require": ["iss", "sub", "aud", "exp", "iat", "jti"],',
+            '                "verify_nbf": False,\n'
+            '                "verify_iss": False,\n'
+            '                "require": ["iss", "sub", "aud", "exp", "iat", "jti"],',
+        ),
+        Mutation(
+            "resource-checks-expiry",
+            RESOURCE_SERVER,
+            "    if moment > expires + CLOCK_SKEW_SECONDS:",
+            "    if False:",
+        ),
+        Mutation(
+            "resource-refuses-a-token-from-the-future",
+            RESOURCE_SERVER,
+            "    if moment < issued_at - CLOCK_SKEW_SECONDS:",
+            "    if False:",
+        ),
+        Mutation(
+            "resource-unreadable-binding-is-not-bearer",
+            RESOURCE_SERVER,
+            "    if not isinstance(bound_to, str) or not bound_to:",
+            "    if False:",
+        ),
+        Mutation(
+            "resource-knows-its-own-address",
+            RESOURCE_SERVER,
+            "    if wanted is None:",
+            "    if False:",
+        ),
+        Mutation(
+            "resource-address-has-no-control-characters",
+            RESOURCE_SERVER,
+            "    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in uri):",
+            "    if False:",
+        ),
+        Mutation(
+            "resource-address-has-no-user",
+            RESOURCE_SERVER,
+            "    if split.username is not None or split.password is not None:\n"
+            "        return None\n"
+            "    return (",
+            "    if False:\n        return None\n    return (",
+        ),
+        Mutation(
+            "resource-proof-identifier",
+            RESOURCE_SERVER,
+            "    if not isinstance(identifier, str) or not identifier or len(identifier) > 128:",
+            "    if False:",
+        ),
+        Mutation(
+            "resource-proof-iat-is-a-number",
+            RESOURCE_SERVER,
+            "    if isinstance(issued, bool) or not isinstance(issued, (int, float)):",
+            "    if False:",
+        ),
+        Mutation(
+            "resource-can-refuse-bearer-tokens",
+            RESOURCE_SERVER,
+            "        if require_bound:",
+            "        if False:",
+        ),
+        Mutation(
+            "resource-bearer-not-dressed-up",
+            RESOURCE_SERVER,
+            '        if scheme.lower() != "bearer" or dpop is not None:',
+            "        if False:",
+        ),
+        Mutation(
+            "resource-bound-token-needs-the-dpop-scheme",
+            RESOURCE_SERVER,
+            '    if scheme.lower() != "dpop":',
+            "    if False:",
+        ),
+        Mutation(
+            "resource-bound-token-needs-a-proof",
+            RESOURCE_SERVER,
+            "    if not dpop:",
+            "    if False:",
+        ),
+        Mutation(
+            "resource-proof-typ",
+            RESOURCE_SERVER,
+            '    if str(proof_header.get("typ", "")).lower() != DPOP_TYP:',
+            "    if False:",
+        ),
+        Mutation(
+            "resource-proof-has-no-private-key",
+            RESOURCE_SERVER,
+            "    if not isinstance(jwk, dict) or _PRIVATE_MEMBERS & set(jwk):",
+            "    if not isinstance(jwk, dict):",
+        ),
+        Mutation(
+            "resource-proof-method",
+            RESOURCE_SERVER,
+            '    if proof.get("htm") != method:',
+            "    if False:",
+        ),
+        Mutation(
+            "resource-proof-address",
+            RESOURCE_SERVER,
+            '    if not isinstance(proof.get("htu"), str) or _target(proof["htu"]) != wanted:',
+            "    if False:",
+        ),
+        Mutation(
+            "resource-proof-age",
+            RESOURCE_SERVER,
+            "        moment - PROOF_MAX_AGE_SECONDS - CLOCK_SKEW_SECONDS <= issued <="
+            " moment + CLOCK_SKEW_SECONDS",
+            "        True",
+        ),
+        Mutation(
+            "resource-proof-is-for-this-token",
+            RESOURCE_SERVER,
+            '    if proof.get("ath") != _b64(hashlib.sha256(token.encode("ascii")).digest()):',
+            "    if False:",
+        ),
+        Mutation(
+            "resource-proof-is-by-the-bound-key",
+            RESOURCE_SERVER,
+            "    if thumbprint(jwk) != bound_to:",
+            "    if False:",
+        ),
+        Mutation(
+            "resource-proof-works-once",
+            RESOURCE_SERVER,
+            "    if replay_key in seen_proofs:",
+            "    if False:",
+        ),
+    ],
 }
 
 TEST_PATHS: dict[str, list[str]] = {
@@ -1060,6 +1464,7 @@ TEST_PATHS: dict[str, list[str]] = {
         "tests/unit/test_verifier_binding.py",
         "tests/negative/test_properties.py",
         "tests/negative/test_entitlements.py",
+        "tests/negative/test_dpop.py",
     ],
     "delegation": [
         "tests/negative/test_hop_proof.py",
@@ -1074,6 +1479,10 @@ TEST_PATHS: dict[str, list[str]] = {
         "tests/negative/test_exchange_attacks.py",
         "tests/negative/test_exchange_guards.py",
         "tests/negative/test_server_hardening.py",
+    ],
+    "dpop": [
+        "tests/negative/test_dpop.py",
+        "tests/interop/test_dpop_resource.py",
     ],
     "governance": [
         "tests/negative/test_entitlements.py",

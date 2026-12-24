@@ -84,6 +84,10 @@ class Client:
     #: older, global form of the same right.
     may_introspect_audiences: frozenset[str] = frozenset()
 
+    #: RFC 9449 s5.2: this client always uses DPoP. A token request from it
+    #: without a proof is refused, so it can never be issued a bearer token.
+    dpop_bound_access_tokens: bool = False
+
     #: Who answers for this identity, what it is for, and who approved it. The
     #: server cannot check any of the three against the world; it records them,
     #: refuses a registry where owner and approver are the same party, and can
@@ -389,6 +393,7 @@ _KNOWN_FIELDS = frozenset(
         "may_target_audiences",
         "may_request_audiences",
         "may_introspect_audiences",
+        "dpop_bound_access_tokens",
         "owner",
         "purpose",
         "approved_by",
@@ -420,10 +425,10 @@ def _build_client(client_id: str, entry: Mapping[str, Any]) -> Client:
         raise ClientRegistryError(
             f"client_id {client_id!r} contains a character that cannot be printed"
         )
-    if client_id.startswith("dlg:"):
+    if client_id.startswith(("dlg:", "dpop:")):
         raise ClientRegistryError(
-            f"client_id {client_id!r}: ids beginning 'dlg:' are reserved for the server's "
-            "own bookkeeping of delegation assertions"
+            f"client_id {client_id!r}: ids beginning 'dlg:' or 'dpop:' are reserved for the "
+            "server's own bookkeeping of delegation assertions and DPoP proofs"
         )
     if not isinstance(entry, Mapping):
         raise ClientRegistryError(f"{client_id}: entry must be an object")
@@ -458,6 +463,9 @@ def _build_client(client_id: str, entry: Mapping[str, Any]) -> Client:
         active=_strict_bool(client_id, entry, "active", default=True),
         jwks=_build_key_set(client_id, entry.get("jwks")),
         may_introspect=_strict_bool(client_id, entry, "may_introspect", default=False),
+        dpop_bound_access_tokens=_strict_bool(
+            client_id, entry, "dpop_bound_access_tokens", default=False
+        ),
         serves_audiences=_build_audiences(client_id, entry, "serves_audiences"),
         may_target_audiences=_optional_audiences(client_id, entry, "may_target_audiences"),
         may_request_audiences=_optional_audiences(client_id, entry, "may_request_audiences"),

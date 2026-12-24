@@ -85,6 +85,14 @@ be among them; a later delegator may narrow the list. Both compare a
 signed statement with a record, which is the server's word unless that record's
 token is supplied too; then both sides of the comparison are signed.
 
+Tokens bound to a key
+---------------------
+A record may say its token is bound to a DPoP key (``cnf_jkt``, RFC 9449). The
+verifier holds a bundle to the server's rule that a bound token is never
+exchanged for a bearer one, and, when the token itself is supplied, to the
+``cnf.jkt`` the service signed. Whether a resource server asked for a proof
+when the token was *used* is not something a bundle can show.
+
 Cycles
 ------
 The server refuses a chain in which a client acts twice, or in which the
@@ -137,6 +145,7 @@ import contextlib
 import hashlib
 import json
 import math
+import re
 import sys
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -164,6 +173,9 @@ DEFAULT_CLOCK_SKEW_SECONDS = 60
 #: Largest timestamp treated as a real instant (the year 9999). Beyond it the
 #: standard library cannot represent the time and comparisons stop meaning much.
 MAX_TIMESTAMP = 253_402_300_799
+
+#: An RFC 7638 SHA-256 thumbprint: 32 bytes, base64url, no padding.
+_THUMBPRINT = re.compile(r"[A-Za-z0-9_-]{43}")
 
 #: Prefix of the failure recorded when a check raised instead of deciding.
 INTERNAL_ERROR = "verifier error (treated as a failure)"
@@ -586,6 +598,14 @@ def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
     expected_act: dict[str, Any] | None = None
     actors: set[Any] = set()
     allowed_resources: set[str] | None = None
+    previous_bound = bool(root.get("cnf_jkt"))
+    for hop in hops:
+        bound_to = hop.get("cnf_jkt")
+        if bound_to is not None and not (
+            isinstance(bound_to, str) and _THUMBPRINT.fullmatch(bound_to)
+        ):
+            result.fail(f"record {hop.get('jti')!r} has a key binding that is not a thumbprint")
+            raise _Stop
 
     result.hops.append(
         {
@@ -596,6 +616,7 @@ def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
             "scope": sorted(previous_scope),
             "verified": True,
             "revoked_at": root.get("revoked_at"),
+            "cnf_jkt": root.get("cnf_jkt") or None,
         }
     )
 
@@ -606,6 +627,7 @@ def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
             "role": "delegated",
             "verified": False,
             "revoked_at": hop.get("revoked_at"),
+            "cnf_jkt": hop.get("cnf_jkt") or None,
         }
 
         try:
@@ -759,6 +781,15 @@ def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
                         f"{issued.isoformat()}",
                         "registration had ended",
                     )
+
+            # Sender constraint does not weaken down a chain: the server refuses to
+            # exchange a token bound to a key for one bound to nothing.
+            if previous_bound and not hop.get("cnf_jkt"):
+                raise _HopFail(
+                    "the token this hop was made from is bound to a key, and this one is "
+                    "bound to none; the server does not issue a bearer token from a bound one",
+                    "binding dropped",
+                )
 
             # The server refuses a chain in which a client acts twice, and one in
             # which the subject of an already delegated token acts on it. Every
@@ -922,6 +953,7 @@ def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
         expected_delegator = hop.get("client_id")
         previous_jti = jti
         actors.add(hop.get("client_id"))
+        previous_bound = bool(hop.get("cnf_jkt"))
 
     if checking_tokens:
         client_keys = _public_keys(trusted_keys, bundle.get("client_keys"))
@@ -965,6 +997,9 @@ def _signed_view(record: dict[str, Any]) -> dict[str, Any]:
         "scope": sorted(_scope_of(record) or set()),
         "act": record.get("act") or None,
         "chain_hash": record.get("chain_hash") or None,
+        # The DPoP key a token is bound to (RFC 9449 s6.1). Absent from a bundle
+        # written before the server recorded it, and from a bearer token.
+        "cnf_jkt": record.get("cnf_jkt") or None,
     }
 
 
@@ -982,7 +1017,22 @@ def _token_view(claims: dict[str, Any]) -> dict[str, Any]:
         "scope": sorted(set(scope.split())) if isinstance(scope, str) else ("not a string", scope),
         "act": claims.get("act") or None,
         "chain_hash": claims.get("chain_hash") or None,
+        "cnf_jkt": _confirmation(claims.get("cnf")),
     }
+
+
+def _confirmation(cnf: Any) -> Any:
+    """The key thumbprint in a token's ``cnf`` claim, or ``None`` without one.
+
+    A ``cnf`` that is present and is not ``{"jkt": "<string>"}`` is returned as
+    something no record can equal, so that an unreadable binding is a mismatch
+    and not a bearer token.
+    """
+    if cnf is None:
+        return None
+    if isinstance(cnf, dict) and isinstance(cnf.get("jkt"), str) and cnf["jkt"]:
+        return cnf["jkt"]
+    return ("not a key thumbprint", repr(cnf))
 
 
 def _check_tokens(
@@ -1126,6 +1176,8 @@ def _render(result: Result, bundle: Any) -> str:
                 lines.append(f"           link:  {hop.get('chain_hash')}")
             else:
                 lines.append(f"           error: {hop.get('error')}")
+        if hop.get("cnf_jkt"):
+            lines.append(f"           bound: to the key {hop['cnf_jkt']} (DPoP)")
         if hop.get("server_signed"):
             lines.append(
                 "           token: signed by the token service, and it matches this record"
@@ -1176,7 +1228,18 @@ def _render(result: Result, bundle: Any) -> str:
         lines.append("FAIL")
         for failure in result.failures:
             lines.append(f"  - {failure}")
-    return "\n".join(lines)
+    # A bundle is somebody else's text, and several of its fields are printed
+    # as they came. A line break in one of them would be a line of this report
+    # written by whoever wrote the bundle, under a verdict that is not theirs.
+    return "\n".join(_one_line(line) for line in lines)
+
+
+def _one_line(text: str) -> str:
+    if text.isprintable():
+        return text
+    return "".join(
+        ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii") for ch in text
+    )
 
 
 def keys_from_registry(registry: Any, *, include_inactive: bool = False) -> dict[str, Any]:

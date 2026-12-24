@@ -73,6 +73,9 @@ class IssuedToken:
     #: The smallest ``max_depth`` any assertion in this chain permitted. Carried
     #: forward so a later delegator cannot widen what an earlier one allowed.
     depth_limit: int | None = None
+    #: RFC 7638 thumbprint of the DPoP key this token is bound to (RFC 9449
+    #: s6.1), or ``None`` for a bearer token.
+    dpop_jkt: str | None = None
     #: The resources every delegator so far allowed this authority to reach,
     #: intersected. ``None`` while no delegator has named any. Carried forward
     #: like the depth limit, and for the same reason.
@@ -311,6 +314,10 @@ def _sign(
         claims["scope"] = " ".join(sorted(record_.scope))
     if record_.act_chain is not None:
         claims["act"] = record_.act_chain
+    if record_.dpop_jkt is not None:
+        # RFC 9449 s6.1. With this in it the token is no longer a bearer token:
+        # a resource server has to see a proof made with this key.
+        claims["cnf"] = {"jkt": record_.dpop_jkt}
     if record_.chain_hash is not None:
         # Not a standard claim. It lets a resource server hand the verifier an
         # exact chain to check, instead of trusting this server's summary of it.
@@ -335,6 +342,7 @@ def issue_exchanged_token(
     chain_hash: str | None = None,
     depth_limit: int | None = None,
     resource_limit: frozenset[str] | None = None,
+    dpop_jkt: str | None = None,
     now: datetime | None = None,
 ) -> tuple[str, IssuedToken]:
     """Mint a delegated token: the subject is preserved, the actor is recorded.
@@ -363,6 +371,7 @@ def issue_exchanged_token(
         chain_hash=chain_hash,
         depth_limit=depth_limit,
         resource_limit=resource_limit,
+        dpop_jkt=dpop_jkt,
         parent_jti=subject.jti,
     )
     try:
@@ -381,6 +390,7 @@ def issue_access_token(
     client: Client,
     scope: frozenset[str],
     audience: str,
+    dpop_jkt: str | None = None,
     now: datetime | None = None,
 ) -> tuple[str, IssuedToken]:
     """Mint and record an RFC 9068 access token."""
@@ -397,6 +407,7 @@ def issue_access_token(
         scope=frozenset(scope),
         issued_at=now,
         expires_at=expires_at,
+        dpop_jkt=dpop_jkt,
     )
 
     # Recorded before the token exists on the wire: a token that cannot be
@@ -477,7 +488,8 @@ def introspection_response(
             "active": True,
             "scope": " ".join(sorted(record_.scope)),
             "client_id": record_.client_id,
-            "token_type": "Bearer",  # noqa: S106
+            # RFC 9449 s6.2: for a bound token this MUST be DPoP.
+            "token_type": "DPoP" if record_.dpop_jkt else "Bearer",
             "exp": int(record_.expires_at.timestamp()),
             "iat": int(record_.issued_at.timestamp()),
             "sub": record_.subject,
@@ -487,4 +499,6 @@ def introspection_response(
         }
         | ({"act": record_.act_chain} if record_.act_chain is not None else {})
         | ({"chain_hash": record_.chain_hash} if record_.chain_hash is not None else {})
+        # RFC 9449 s6.2: the resource server checks the binding itself, with this.
+        | ({"cnf": {"jkt": record_.dpop_jkt}} if record_.dpop_jkt is not None else {})
     )

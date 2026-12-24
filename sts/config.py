@@ -119,6 +119,16 @@ class Settings(BaseSettings):
     #: with no list can obtain no token.
     require_audience_entitlements: bool = False
 
+    #: How long after its ``iat`` a DPoP proof is accepted (RFC 9449 s11.1 asks
+    #: for "seconds or minutes"). The clock tolerance is added on both sides.
+    dpop_proof_max_age_seconds: int = 60
+
+    #: Whether every token request must carry a DPoP proof, so that every token
+    #: this server issues is bound to a key. Off by default: a client opts in by
+    #: sending a proof, or the registry marks it ``dpop_bound_access_tokens``.
+    #: On, there are no bearer tokens.
+    require_dpop: bool = False
+
     #: Whether every client in the registry must record an owner, a purpose and
     #: an approver. The server cannot verify them; it can refuse to run without
     #: them.
@@ -134,6 +144,11 @@ class Settings(BaseSettings):
         self._validate_alg()
         self._validate_audiences()
         self._validate_key_timings()
+        if not 1 <= self.dpop_proof_max_age_seconds <= 300:
+            raise ValueError(
+                "dpop_proof_max_age_seconds must be between 1 and 300: a proof is for one "
+                "request, and one accepted for longer is a credential to replay"
+            )
         if self.require_token_bound_delegation and not self.require_delegation_assertions:
             raise ValueError(
                 "require_token_bound_delegation needs require_delegation_assertions: an "

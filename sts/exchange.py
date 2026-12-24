@@ -55,6 +55,7 @@ from .delegation import (
     link_hash,
     verify_delegation_assertion,
 )
+from .dpop import InvalidDPoPProof
 from .errors import (
     InvalidRequest,
     InvalidScope,
@@ -223,6 +224,7 @@ def validate_exchange(
     delegation_assertion: str | None = None,
     jti_cache: JtiCache | None = None,
     assertion_store: AssertionStore | None = None,
+    dpop_jkt: str | None = None,
 ) -> ExchangeRequest:
     """Validate an RFC 8693 request, or raise an ``OAuthError``."""
     if not subject_token:
@@ -272,6 +274,14 @@ def validate_exchange(
         raise InvalidSubjectToken(
             "subject_token is not valid", reason_code="exchange_not_permitted"
         )
+
+    # Sender constraint does not weaken down a chain. A token bound to a key was
+    # obtained by a party that proved it held one; exchanging it for a bearer
+    # token would hand everything after this hop to whoever copies that token.
+    # Asked only of a caller already shown to be entitled to the subject token,
+    # so the answer tells nobody else that the token is bound.
+    if subject.dpop_jkt is not None and dpop_jkt is None:
+        raise InvalidDPoPProof("dpop_required_by_chain")
 
     if actor_token is not None:
         # Supported only when it names the caller itself. Accepting an arbitrary

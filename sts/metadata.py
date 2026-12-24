@@ -90,6 +90,9 @@ def authorization_server_metadata(
     if has_token_endpoint:
         # Emitted even when empty: see the note on the parameter above.
         doc["grant_types_supported"] = list(grant_types or ())
+        # RFC 9449 s5.1: this is how a client learns that DPoP is supported at
+        # all, and with which algorithms.
+        doc["dpop_signing_alg_values_supported"] = list(SUPPORTED_SIGNING_ALGS)
 
     for member, prefix in _AUTHENTICATED_ENDPOINTS.items():
         if member in endpoints:

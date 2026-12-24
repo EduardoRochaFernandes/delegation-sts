@@ -80,6 +80,8 @@ def build_bundle(
             "scope": sorted(record.scope),
             "act": record.act_chain,
             "chain_hash": record.chain_hash,
+            # The DPoP key the token is bound to, or null for a bearer token.
+            "cnf_jkt": record.dpop_jkt,
             "issued_at": record.issued_at.isoformat(),
             "expires_at": record.expires_at.isoformat(),
             "revoked_at": record.revoked_at.isoformat() if record.revoked_at else None,

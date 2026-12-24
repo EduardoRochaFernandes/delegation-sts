@@ -21,10 +21,14 @@ an operator would:
    delegator's own signature catches, because the delegator said where its
    authority could be taken;
 9. rewrites a record's expiry, which no delegator signs, and runs the verifier
-   with and without the token.
+   with and without the token;
+10. plays the billing service receiving the newest token: from the backend with
+    a DPoP proof made with its key, as a copy sent as a bearer token, and as a
+    copy with a proof made with somebody else's key.
 
 Exit status is 0 only if the genuine bundle verifies, the tampered ones do not,
-and the rewritten expiry is caught exactly when the token is supplied. Nothing is
+the rewritten expiry is caught exactly when the token is supplied, and only the
+backend's own request is let in. Nothing is
 left running, and everything it writes goes to a temporary directory that is
 printed at the end.
 
@@ -52,6 +56,7 @@ from pathlib import Path
 import httpx
 
 from demo.parties import R1, R2, R3, Party, claims_of
+from demo.resource_server import Refused, check_request
 from sts.config import TOKEN_EXCHANGE_GRANT, Settings
 from sts.metadata import ACCESS_TOKEN_TYPE
 
@@ -85,6 +90,8 @@ def prepare(registry_dir: Path, keys_dir: Path) -> dict[str, Party]:
                 "max_delegation_depth": 0,
                 # It starts chains at the inventory API and nowhere else.
                 "may_request_audiences": [R1],
+                # It always uses DPoP: it is never issued a bearer token.
+                "dpop_bound_access_tokens": True,
                 "jwks": [parties["agent"].public_jwk()],
             },
             "frontend": {
@@ -100,6 +107,8 @@ def prepare(registry_dir: Path, keys_dir: Path) -> dict[str, Party]:
                 "may_target_audiences": [R2],
                 # A resource server looks up the tokens presented to it, only.
                 "may_introspect_audiences": [R1],
+                # It always uses DPoP: it is never issued a bearer token.
+                "dpop_bound_access_tokens": True,
                 "jwks": [parties["frontend"].public_jwk()],
             },
             "backend": {
@@ -114,6 +123,8 @@ def prepare(registry_dir: Path, keys_dir: Path) -> dict[str, Party]:
                 "serves_audiences": [R2],
                 "may_target_audiences": [R3],
                 "may_introspect_audiences": [R2],
+                # It always uses DPoP: it is never issued a bearer token.
+                "dpop_bound_access_tokens": True,
                 "jwks": [parties["backend"].public_jwk()],
             },
         }
@@ -194,8 +205,8 @@ def build_chain(base: str, parties: dict[str, Party], workdir: Path) -> Path:
     settings = Settings(issuer=base, resource_audiences=(R1, R2, R3))
     agent, frontend, backend = (parties[name] for name in PARTIES)
 
-    def post(path: str, data: dict) -> httpx.Response:
-        return httpx.post(f"{base}{path}", data=data, timeout=10.0)
+    def post(path: str, data: dict, headers: dict | None = None) -> httpx.Response:
+        return httpx.post(f"{base}{path}", data=data, headers=headers, timeout=10.0)
 
     def exchange(actor: Party, subject_token: str, resource: str, proof: str | None):
         body = actor.auth(settings) | {
@@ -206,12 +217,21 @@ def build_chain(base: str, parties: dict[str, Party], workdir: Path) -> Path:
         }
         if proof is not None:
             body["delegation_assertion"] = proof
-        return post("/token", body)
+        # Every token request carries a DPoP proof, so every token is bound to
+        # the key of the party it is issued to.
+        return post("/token", body, actor.dpop(settings))
 
-    r = post("/token", agent.auth(settings) | {"grant_type": "client_credentials", "resource": R1})
+    r = post(
+        "/token",
+        agent.auth(settings) | {"grant_type": "client_credentials", "resource": R1},
+        agent.dpop(settings),
+    )
     r.raise_for_status()
     t1 = r.json()["access_token"]
-    print(f"\n3. agent obtains a token              -> HTTP {r.status_code}")
+    print(
+        f"\n3. agent obtains a token              -> HTTP {r.status_code}  "
+        f"token_type={r.json()['token_type']}"
+    )
 
     r = exchange(frontend, t1, R2, None)
     print(f"4. exchange WITHOUT a hop proof        -> HTTP {r.status_code} {r.json().get('error')}")
@@ -276,6 +296,42 @@ def build_chain(base: str, parties: dict[str, Party], workdir: Path) -> Path:
     )
     print("     the backend keeps its token; the auditor keeps the service's public keys")
     return bundle_path
+
+
+def use_at_resource(token_path: Path, backend: Party, issuer: str) -> bool:
+    """What the billing service does when the newest token arrives, three ways."""
+    token = token_path.read_text(encoding="utf-8").strip()
+    service_keys = json.loads(token_path.with_name(SERVER_KEYS_FILE).read_text(encoding="utf-8"))
+    url = f"{R3}/invoices"
+    seen: set[str] = set()
+
+    def attempt(authorization: str, dpop: str | None) -> str:
+        try:
+            check_request(
+                authorization=authorization,
+                dpop=dpop,
+                method="GET",
+                url=url,
+                service_keys=service_keys,
+                issuer=issuer,
+                audience=R3,
+                seen_proofs=seen,
+            )
+        except Refused as refused:
+            return f"refused - {refused.reason}"
+        return "let in"
+
+    thief = Party("someone-who-copied-the-token")
+    holder = attempt(f"DPoP {token}", backend.proof("GET", url, token=token))
+    as_bearer = attempt(f"Bearer {token}", None)
+    other_key = attempt(f"DPoP {token}", thief.proof("GET", url, token=token))
+    print("\n13. The newest token, used at the billing service.")
+    print(f"    by the backend, with a proof from its key      -> {holder}")
+    print(f"    a copy, sent as a bearer token                 -> {as_bearer}")
+    print(f"    a copy, with a proof from somebody else's key  -> {other_key}")
+    return (
+        holder == "let in" and as_bearer.startswith("refused") and other_key.startswith("refused")
+    )
 
 
 def audit(bundle_path: Path, registry_path: Path, issuer: str) -> bool:
@@ -344,9 +400,11 @@ def run_against(base: str, registry_dir: Path, keys_dir: Path, workdir: Path) ->
     print("=" * 72)
     print(f"2. Using the STS already running at {base}.")
     _wait_until_up(base)
-    bundle_path = build_chain(base, _load_parties(keys_dir), workdir)
+    parties = _load_parties(keys_dir)
+    bundle_path = build_chain(base, parties, workdir)
     print("\n8. From here on nothing talks to the server.")
     ok = audit(bundle_path, registry_dir / REGISTRY_FILE, base)
+    ok = use_at_resource(bundle_path.with_name(TOKEN_FILE), parties["backend"], base) and ok
     print(f"\nFiles kept in {workdir}")
     print("=" * 72)
     return 0 if ok else 1
@@ -398,6 +456,7 @@ def run_everything() -> int:
     print("\n8. Server stopped. Everything from here on is offline.")
 
     ok = audit(bundle_path, registry_path, base)
+    ok = use_at_resource(bundle_path.with_name(TOKEN_FILE), parties["backend"], base) and ok
     print(f"\nFiles kept in {workdir}")
     print("=" * 72)
     return 0 if ok else 1

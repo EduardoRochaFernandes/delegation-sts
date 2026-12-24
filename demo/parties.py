@@ -7,6 +7,7 @@ two cannot drift apart in how a client authenticates or signs a delegation.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -23,21 +24,50 @@ ASSERTION_TYPE = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"  # noq
 
 
 class Party:
-    """A client with its own keypair, able to authenticate and to delegate."""
+    """A client with its own keypair, able to authenticate and to delegate.
 
-    def __init__(self, client_id: str, key: ECKey | None = None) -> None:
+    It holds a second key as well, for DPoP: the tokens it is issued are bound
+    to that key, and only a request signed with it can use them.
+    """
+
+    def __init__(
+        self, client_id: str, key: ECKey | None = None, dpop_key: ECKey | None = None
+    ) -> None:
         self.client_id = client_id
         self.key = key or ECKey.generate_key("P-256", auto_kid=True)
+        self.dpop_key = dpop_key or ECKey.generate_key("P-256")
 
     def private_jwk(self) -> dict:
-        """The keypair, for a party that has to be restored in another process.
+        """Both keypairs, for a party that has to be restored in another process.
 
         Only the demos use this, and only for throwaway keys they generated."""
-        return self.key.as_dict(private=True)
+        return {"auth": self.key.as_dict(private=True), "dpop": self.dpop_key.as_dict(private=True)}
 
     @classmethod
-    def restore(cls, client_id: str, private_jwk: dict) -> Party:
-        return cls(client_id, ECKey.import_key(private_jwk))
+    def restore(cls, client_id: str, stored: dict) -> Party:
+        return cls(client_id, ECKey.import_key(stored["auth"]), ECKey.import_key(stored["dpop"]))
+
+    def proof(self, method: str, url: str, *, token: str | None = None) -> str:
+        """A DPoP proof (RFC 9449) for one request: this method, this address,
+        now. With ``token``, for using that token at a resource server."""
+        claims = {
+            "jti": str(uuid.uuid4()),
+            "htm": method,
+            "htu": url,
+            "iat": int(datetime.now(UTC).timestamp()),
+        }
+        if token is not None:
+            digest = hashlib.sha256(token.encode("ascii")).digest()
+            claims["ath"] = base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
+        return jose.encode(
+            {"typ": "dpop+jwt", "alg": "ES256", "jwk": self.dpop_key.as_dict(private=False)},
+            claims,
+            self.dpop_key,
+        )
+
+    def dpop(self, settings: Settings) -> dict[str, str]:
+        """The header that makes a token request a DPoP one."""
+        return {"DPoP": self.proof("POST", settings.token_endpoint)}
 
     @property
     def kid(self) -> str:
