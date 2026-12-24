@@ -44,7 +44,38 @@ scope      = <optional, space-separated; must be within the client's allowed_sco
 ```
 
 `resource` may be omitted only when the server serves exactly one. The answer is
-RFC 6749 §5.1: `access_token`, `token_type: Bearer`, `expires_in`, `scope`.
+RFC 6749 §5.1: `access_token`, `token_type`, `expires_in`, `scope`.
+
+### 2.1 Binding the token to a key (DPoP)
+
+Send a `DPoP` header with the request (RFC 9449) and the token is bound to the
+key that signed it: `token_type` is `DPoP` and the token carries
+`cnf: {"jkt": "<thumbprint>"}`. Without the header `token_type` is `Bearer`,
+unless the registry or the deployment requires a proof, in which case the
+request is refused.
+
+```
+DPoP: <JWT>
+  header:  typ = dpop+jwt, alg = ES256 | RS256, jwk = <the public key>
+  claims:  jti = <unique>, htm = POST, htu = <the token endpoint>, iat = <now>
+```
+
+A proof is for one request: make a new one each time. It is accepted once, by
+anyone, for the whole server, and only while its `iat` is no more than 60
+seconds in the past, with the server's clock tolerance (60 seconds by default)
+allowed on both sides: so from a minute "before" `iat` to two minutes after. A
+bad proof, or a missing one where it is required, is `400 invalid_dpop_proof`.
+
+The key is the client's choice and need not be the one it authenticates with.
+It is EC P-256 or RSA of at least 2048 bits, and its numbers are written the
+one way RFC 7518 gives: coordinates of exactly 32 bytes, no leading zero byte on
+an RSA modulus or exponent, base64url with no padding. Anything else is
+refused, because the thumbprint is a hash of those strings as written and a key
+must have only one.
+
+To *use* a bound token, a resource server must be sent
+`Authorization: DPoP <token>` and a fresh proof for that request, whose `ath` is
+the base64url SHA-256 of the token. `demo/resource_server.py` is that check.
 
 The token is an RFC 9068 JWT (`typ: at+jwt`) with `iss`, `sub` and `client_id`
 (both the client id), `aud`, `exp`, `iat`, `jti`, `scope`.
@@ -100,7 +131,10 @@ The new token's scope is the smallest of: the subject token's scope, the
 caller's `allowed_scopes`, and `dlg.scope`. If nothing is left, the exchange is
 refused: there is no such thing as a delegated token with no scope.
 
-The answer adds `issued_token_type`. The new token carries, in addition to §2:
+The answer adds `issued_token_type`. A `DPoP` header binds the new token to the
+caller's key, as in §2.1, and is **required** when the subject token is itself
+bound: a bound token is never exchanged for a bearer one. The new token
+carries, in addition to §2:
 
 | Claim | |
 |---|---|
@@ -143,6 +177,7 @@ Returns the bundle for the chain behind that token:
       "audience": "…", "scope": ["read"],
       "act": {"sub": "backend", "act": {"sub": "frontend"}},
       "chain_hash": "…",
+      "cnf_jkt": "<thumbprint of the DPoP key the token is bound to, or null>",
       "assertion": "<the dlg+jwt that authorised this hop>",
       "issued_at": "…", "expires_at": "…", "revoked_at": null
     }
@@ -200,8 +235,8 @@ For each token the verifier requires that: its `typ` is `at+jwt`; it is signed
 with a key in that set, the algorithm decided by the key; that key is not also
 one of the clients' keys; its `iss` is the issuer you named; its `jti` is a
 record in the bundle; and its `sub`, `client_id`, `aud`, `scope`, `act`,
-`chain_hash`, `iat` and `exp` are that record's (scope as a set of words, times
-to the whole second). The record's `chain_hash` has by then been recomputed from
+`chain_hash`, `cnf.jkt`, `iat` and `exp` are that record's (scope as a set of
+words, times to the whole second). The record's `chain_hash` has by then been recomputed from
 the assertions, so this ties the token to the chain and not merely to a number
 in a file.
 
@@ -239,7 +274,8 @@ What all of this proves, and the list of what it does not, is in
 ## Discovery
 
 `GET /.well-known/oauth-authorization-server` (RFC 8414) lists the endpoints and
-algorithms and the scopes registered clients can hold. Several members are this
+algorithms and the scopes registered clients can hold, and
+`dpop_signing_alg_values_supported` (RFC 9449). Several members are this
 project's own and not RFC 8414's: `evidence_endpoint` with its two
 `…_auth_…_supported` companions, `subject_token_types_supported`,
 `delegation_assertion_required`, `delegation_assertion_typ` and

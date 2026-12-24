@@ -106,8 +106,8 @@ token service.
   checks stop a record being *rewritten* to an audience the delegator excluded,
   and do not show that the token really had that identifier. With the tokens,
   both sides are signed.
-- `token_jti` binds an assertion to a token, not a token to its holder. The
-  tokens are still bearer tokens.
+- `token_jti` binds an assertion to a token, not a token to its holder. That is
+  DPoP's job ([ADR 0014](0014-sender-constrained-tokens.md)).
 - A delegator can name resources the delegatee is not allowed to target, or
   that do not exist. Nothing is gained by it, and the server says nothing
   about it.

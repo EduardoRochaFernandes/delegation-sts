@@ -26,7 +26,8 @@ top to bottom; it is numbered to match.
 | 3:50 | Step 10 | "Now the same evidence with one statement edited to grant write access. It fails, and names the hop. The signature no longer matches, and nobody without that client's private key can make it match." |
 | 4:10 | Step 11 | "A subtler edit: no signature is touched, only the server's record of where the last token could be used. It still fails, because when the frontend delegated it also signed *where* its authority could be taken." |
 | 4:25 | Step 12 | "And one nobody delegating could have signed: when the token expired. On its own that passes. Checked against the token the server signed, it fails, and says which claim differs." |
-| 4:40 | — | "Limits, so nobody is misled: these are bearer tokens, the keys live in memory, and the signed statement is my own format, not a standard. Each of those is written down in the threat model, with the test that pins it." |
+| 4:35 | Step 13 | "Last: the token arriving at the service it was for. From the backend, with a proof made by its key, it is let in. A copy of the same token, sent the way a stolen one would be, is refused: the token is bound to a key the thief does not have." |
+| 4:50 | — | "Limits, so nobody is misled: a resource server has to ask for that proof or the binding does nothing, the keys live in memory, and the signed statement is my own format, not a standard. Each of those is written down in the threat model, with the test that pins it." |
 
 ## If someone asks
 
@@ -39,7 +40,7 @@ yes, as a preview feature, and well. It stops after one hop: a delegated token
 cannot be exchanged again. `tests/differential/` shows that against a real
 Keycloak 26.8.4. Service-to-service chains are the case this project covers.
 
-**"What would you do next?"** — Bind tokens to their holder's key with DPoP.
+**"What would you do next?"** — Make it survive a restart. Keys, tokens and evidence are all in memory.
 Without that a stolen token is still usable, however well its history verifies.
 
 **"How do you know the tests test anything?"** — `tools/mutate.py` removes each

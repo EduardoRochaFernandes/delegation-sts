@@ -23,6 +23,7 @@ delegation chain and their tests ([ADR 0001](adr/0001-no-authorization-endpoint.
 | **4 — Provable chain** | Signed hop assertions, scope attenuation, hash-linked chain, offline verifier | The verifier returns PASS for a genuine chain and FAIL, naming the link, for a tampered one | Done, after the review found the first verifier could be made to PASS a forgery. [Review 0005](reviews/0005-phase-4.md) |
 | **5 — Hardening** | Evidence export, differential and property-based tests, documentation, a runnable demo | CI is green; the negative suite covers the planned attack list; the demo runs from `docker compose up` on a clean machine | Done, with the caveats below. [Review 0006](reviews/0006-phase-5.md) |
 | **After publication** | Not planned: three weaknesses named by a written assessment of the published repository | Each is fixed with a test that only that fix can pass, or recorded as open | The verifier checks a bundle against a token the service signed, refuses the cycles the server refuses, and reads a key's validity period. [Review 0007](reviews/0007-after-publication.md) |
+| **6 — Sender-constrained tokens** | Not in the original plan's five phases; the first item of "not done" since the start. DPoP (RFC 9449) at the token endpoint | A copy of a token is refused by a resource server that checks; a bound chain stays bound; every §4.3 check has a test | Done. [ADR 0014](adr/0014-sender-constrained-tokens.md), [Review 0008](reviews/0008-phase-6.md) |
 | **After a hands-on evaluation** | Not planned: two defects it found, and the declared gaps it reproduced that were within reach | As above | An audit line cannot be forged; several workers serve nothing. A delegator can name its token and its destination; a client can be held to the resources it may ask for and look up; a registration has an owner, an approver and an end, and the registry can be reviewed. Same review, its addenda; [ADR 0012](adr/0012-assertion-names-token-and-destination.md), [ADR 0013](adr/0013-who-answers-for-a-client.md) |
 
 ## Phase 5 against its own criterion
@@ -56,14 +57,15 @@ delegation chain and their tests ([ADR 0001](adr/0001-no-authorization-endpoint.
 
 ## Not done, in rough order of value
 
-1. **Sender-constrained tokens** (DPoP, RFC 9449). Tokens are bearer tokens; this
-   is the largest gap against [requirements.md](requirements.md).
+1. **Durable stores and a real key store.** Everything is in process memory, and
+   with tokens now bindable to a key this is the largest gap that remains.
 2. **A signed export.** Since [ADR 0010](adr/0010-token-bound-evidence.md) a
    bundle can be checked against the token the service signed, and since
    [ADR 0012](adr/0012-assertion-names-token-and-destination.md) a delegator can
    name its token and its destination. Records whose own token is not supplied
    are still the server's word; an export the service signs would cover them.
-3. **Durable stores and a real key store.** Everything is in process memory.
+3. **A DPoP nonce, and mTLS-bound tokens (RFC 8705)** for deployments that
+   already have client certificates.
 4. **An audit-only credential** for exporting evidence, and **operator-side
    revocation and registry reload**, so that ending an identity does not need a
    restart that discards the evidence about it.

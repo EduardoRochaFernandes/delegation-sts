@@ -85,11 +85,10 @@ These matter more than the mechanism.
   exists so an existing estate can migrate.
 - **The delegator's key is the whole trust anchor.** A compromised client key
   forges that client's hops, and nothing here detects it.
-- **Tokens are bearer tokens.** Nothing binds an access token to a key the
-  presenter proves possession of. This is R9 of the gap analysis and is the
-  largest unaddressed requirement; DPoP (RFC 9449) or mTLS (RFC 8705) is the
-  obvious next piece of work and is not started. See
-  [requirements.md](../requirements.md).
+- **Tokens were bearer tokens when this was written.** Nothing bound an access
+  token to a key the presenter proves possession of; this was R9 of the gap
+  analysis and the largest unaddressed requirement. [ADR 0014](0014-sender-constrained-tokens.md)
+  adds DPoP (RFC 9449) as an option. mTLS (RFC 8705) is still not implemented.
 - **A first-hop assertion is not bound to a specific token.** It names a
   delegator, a delegatee and a subject, so within its 300-second life it can be
   spent on any token that delegator holds for that subject. Binding it to a token

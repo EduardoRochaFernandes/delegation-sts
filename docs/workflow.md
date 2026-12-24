@@ -98,6 +98,7 @@ rule, build the fixture so that *only* that rule can make it pass.
 78 mutations, 70 killed, 8 equivalent, none surviving. After the fixes in
 [review 0007](reviews/0007-after-publication.md): 115, then 156 with a fifth
 target for the registry's rules; 146 killed, 10 equivalent, none surviving.
+After Phase 6, with a sixth target for DPoP: 219.
 
 - **killed** — a test fails when the check is removed, and the harness names it.
   The protection is tested.

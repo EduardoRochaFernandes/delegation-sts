@@ -35,7 +35,7 @@ must define, not how.
 | **R6** ◻ | Revocation semantics MUST be defined | **addressed** | `parent_jti` linkage: revoking an ancestor withdraws the subtree, for introspection and for further exchange alike. RFC 7009 endpoint. **Gap:** a revoked JWT still verifies cryptographically until it expires, so a resource server that does not introspect keeps accepting it |
 | **R7** ◻ | Token validation and introspection requirements MUST be defined | **addressed** | RFC 7662 introspection reports `act` and `chain_hash`; `typ` pins the artefact type |
 | **R8** ◻ | Delegation artifact security semantics MUST be defined | **addressed** | `dlg+jwt`, signed by the delegator, single-use `jti`, size and lifetime caps, closed algorithm allowlist |
-| **R9** | Delegated authority binding semantics MUST be defined | **partial** | R9 asks what the authority is bound to. Here: bound to the **delegatee's client identity** (`dlg.to`, checked against the authenticated caller) and to **one chain position** (`parent_hash`). **Not** bound to a key the presenter proves possession of — there is no DPoP or mTLS binding, so a stolen access token is still a bearer token. This is the largest honest gap in the implementation |
+| **R9** | Delegated authority binding semantics MUST be defined | **addressed, opt-in** | R9 asks what the authority is bound to. Here: to the **delegatee's client identity** (`dlg.to`, checked against the authenticated caller); to **one chain position** (`parent_hash`) and, when the delegator says so, to one token (`dlg.token_jti`); and, when the client sends a DPoP proof, to a **key the presenter proves possession of** (`cnf.jkt`, RFC 9449), which a chain then keeps to its end. The last is not the default, and it constrains the presenter only where the resource server checks |
 | **R10** ◻ | Least-privilege and authority attenuation analysis | **addressed** | Scope narrows only, across three ceilings, each with a test that fails when it is removed |
 | **R11** | Re-delegation semantics MUST be explicit | **addressed** | R11(a) "whether that mechanism carries re-delegation permission": `dlg.max_depth`, with the smallest cap in the chain winning. R11(b) "depth constraints and chain integrity": per-client depth, a hard ceiling of 10, cycles refused, hash-linked integrity |
 | **R12** | Delegation provenance requirements MUST be defined | **partly addressed — and the project's reason to exist** | R12(a) asks for "per-artifact audit metadata (issuer, subject, issuance time, unique artifact identifier) and the history of successive actors ... together with the integrity, verification, and traversal procedures". That is the assertion store plus the hash-linked chain plus `verifier/verify_chain.py`. The draft marks **5 of 7 sub-requirements as RFC gaps** **Only R12(a) is implemented.** The remaining sub-requirements, (b) to (g), have not been read closely enough to claim |
@@ -48,9 +48,10 @@ must define, not how.
 - It does not implement the IETF agent-delegation draft. That draft extends the
   authorization code flow for **user** consent; this is machine-to-machine with
   no user present. See [prior-art.md](prior-art.md).
-- It does not satisfy R13 at all, and only partly satisfies R3, R9 and R14.
-- **R9 is the most significant weakness**: tokens here are bearer tokens. Sender-constraining them (DPoP, RFC 9449, or mTLS, RFC 8705)
-  is the obvious next piece of work and is not started.
+- It does not satisfy R13 at all, and only partly satisfies R3 and R14.
+- **R9 was the most significant weakness** and is now addressed as an option: tokens can be bound to a key with DPoP (RFC 9449),
+  and a chain that is bound stays bound. A deployment that does not require it still issues bearer tokens, and mTLS (RFC 8705) is
+  not implemented. See [ADR 0014](adr/0014-sender-constrained-tokens.md).
 
 ## Requirement first, mechanism second
 

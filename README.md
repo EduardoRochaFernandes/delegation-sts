@@ -47,7 +47,7 @@ else: `docker compose up --build`.
 the server, and verifies the evidence in a third process. Abridged output:
 
 ```text
-3. agent obtains a token              -> HTTP 200
+3. agent obtains a token              -> HTTP 200  token_type=DPoP
 4. exchange WITHOUT a hop proof        -> HTTP 400 invalid_request
 5. agent delegates to frontend         -> HTTP 200  act={"sub": "frontend"}
 6. frontend delegates to backend       -> HTTP 200  act={"sub": "backend", "act": {"sub": "frontend"}}
@@ -95,6 +95,11 @@ the server, and verifies the evidence in a third process. Abridged output:
 
      FAIL
        - record … does not match the token the service signed: exp differ
+
+13. The newest token, used at the billing service.
+    by the backend, with a proof from its key      -> let in
+    a copy, sent as a bearer token                 -> refused - a token bound to a key was presented as a bearer token
+    a copy, with a proof from somebody else's key  -> refused - proof was made with a key the token is not bound to
 ```
 
 ## How it works
@@ -142,6 +147,9 @@ The verifier is deliberately a separate program: it uses a different JOSE
 library from the server (PyJWT, not joserfc), reimplements the hash, and imports
 nothing from the server. A bug would have to exist twice to cancel out.
 
+And each token can be bound to a key its holder proves possession of (DPoP),
+so that a copy of a token is not a way into the chain.
+
 A fourth thing ties the chain to the service that issued it. The `chain_hash`
 is inside the access token, which the service signs. Given the newest token and
 the service's public keys, the verifier checks the bundle against what the
@@ -154,6 +162,7 @@ flowchart LR
         app["app.py<br/>HTTP surface"] --> auth["clientauth.py<br/>private_key_jwt"]
         app --> ex["exchange.py<br/>who may exchange what"]
         ex --> dlg["delegation.py<br/>hop assertions, chain hash"]
+        app --> dp["dpop.py<br/>proofs, key binding"]
         app --> tok["tokens.py<br/>issue, introspect, revoke"]
         tok --> ks["keystore.py<br/>rotation, JWKS"]
         app --> ev["evidence.py<br/>bundle export"]
@@ -207,9 +216,12 @@ Three more limits to know before describing this to anyone:
   can forge a hop; someone with the service's key can sign a token for any chain
   the delegators' signatures allow, dated as they please; someone with neither
   can do neither.
-- The tokens are plain **bearer tokens**. Nothing binds one to its holder (no
-  DPoP, no mTLS). That is the largest gap against the requirements this project
-  maps itself to.
+- A token is a **bearer token unless the client asks for more**. With a DPoP
+  proof ([RFC 9449](https://www.rfc-editor.org/rfc/rfc9449)) it is bound to a
+  key, and a registry flag or one setting makes that mandatory. But binding is
+  the token service's half: a resource server that does not ask for the proof
+  treats a bound token as a bearer one, and nothing here can make it ask.
+  [ADR 0014](docs/adr/0014-sender-constrained-tokens.md).
 - `dlg+jwt` is **this project's own mechanism**, informed by current IETF drafts
   but conformant to none of them. It is not a standard.
 
@@ -242,6 +254,7 @@ and SPIFFE are covered in [docs/prior-art.md](docs/prior-art.md).
 | [RFC 7517](https://www.rfc-editor.org/rfc/rfc7517) / [7638](https://www.rfc-editor.org/rfc/rfc7638) JWK and thumbprints | The server's `kid` is the thumbprint. Staged rotation, off by default |
 | [RFC 7523](https://www.rfc-editor.org/rfc/rfc7523) `private_key_jwt`, as updated by [RFC 10070](https://datatracker.ietf.org/doc/rfc10070/) | The only client authentication; no shared secrets. `aud` must be the issuer, alone |
 | [RFC 9068](https://www.rfc-editor.org/rfc/rfc9068) JWT access tokens | `at+jwt`, ES256 or RS256 |
+| [RFC 9449](https://www.rfc-editor.org/rfc/rfc9449) DPoP | Proofs at the token endpoint; tokens bound with `cnf.jkt`; a bound token is never exchanged for a bearer one. Replay by `jti`, no server nonce. A reference check for a resource server is in `demo/` |
 | [RFC 7662](https://www.rfc-editor.org/rfc/rfc7662) Introspection, [RFC 7009](https://www.rfc-editor.org/rfc/rfc7009) Revocation | Owner-scoped; revoking a token withdraws everything delegated from it |
 | [RFC 8707](https://www.rfc-editor.org/rfc/rfc8707) Resource indicators | One `resource` per token |
 | [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693) Token Exchange | Delegation only; impersonation is not implemented |
@@ -256,8 +269,8 @@ and SPIFFE are covered in [docs/prior-art.md](docs/prior-art.md).
   enough to test properly — [ADR 0001](docs/adr/0001-no-authorization-endpoint.md).
 - **No persistence.** Keys and stores live in process memory and are lost on
   restart, and the server must run as a **single worker process**.
-- **No sender-constrained tokens**, no rate limiting, no dynamic client
-  registration.
+- **No rate limiting, no dynamic client registration, no mTLS.** Tokens can be
+  sender-constrained with DPoP; there is no server nonce for it.
 - **It is not an identity governance platform.** The registry records who owns
   each client, why, who approved it and until when, and `python -m sts.review`
   prints it as an access review; there is no directory behind those names, no
@@ -276,7 +289,7 @@ about refusals.
 | `tests/negative` | Bad input is refused, including property-based tests that state rules ("no altered assertion ever verifies") and let Hypothesis look for counter-examples |
 | `tests/interop` | PyJWT, which shares no code with the server, accepts its tokens; both demos run end to end |
 | `tests/differential` | Same requests against a real Keycloak |
-| `tools/mutate.py` | Removes a listed set of security checks one at a time — in the verifier, the hop-assertion code, the exchange, the evidence path and the registry's rules — and requires a test to notice each. A test that survives its own mutation is decoration |
+| `tools/mutate.py` | Removes a listed set of security checks one at a time — in the verifier, the hop-assertion code, the exchange, the evidence path, the registry's rules and the DPoP checks — and requires a test to notice each. A test that survives its own mutation is decoration |
 
 ```powershell
 .\check.ps1                                   # format, lint, every layer   (./check.sh elsewhere)
@@ -356,7 +369,8 @@ software this sits beside.
 ```
 sts/          the authorization server
 verifier/     the offline chain verifier; imports nothing from sts/
-demo/         run_demo.py (in-process) and live.py (real processes, real HTTP)
+demo/         run_demo.py (in-process), live.py (real processes, real HTTP),
+              resource_server.py (what a service must check before letting a token in)
 tests/        unit | negative | interop | differential
 tools/        mutation harness
 docs/         ADRs, threat model, reviews, comparisons
