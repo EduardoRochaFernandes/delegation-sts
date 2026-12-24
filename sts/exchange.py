@@ -50,6 +50,7 @@ from .config import Settings
 from .delegation import (
     AssertionStore,
     DelegationAssertion,
+    InvalidDelegation,
     consume_delegation_assertion,
     link_hash,
     verify_delegation_assertion,
@@ -105,6 +106,8 @@ class ExchangeRequest:
     assertion: DelegationAssertion | None = None
     #: Chain hash for the token about to be issued.
     chain_hash: str | None = None
+    #: Where the delegators so far allow this authority to go, carried forward.
+    resource_limit: frozenset[str] | None = None
 
 
 def _actor_chain_of(subject: IssuedToken) -> dict[str, Any] | None:
@@ -249,6 +252,17 @@ def validate_exchange(
         # Indistinguishable from a token that never existed.
         raise InvalidSubjectToken("subject_token is not valid")
 
+    # A chain acts for its subject and through whoever holds the token. If
+    # either has been switched off or has passed its end date, the chain stops
+    # here. Without this only the *delegator* was looked at, so a chain went on
+    # growing between two services after the identity it acted for had ended.
+    for party in {subject.subject, subject.client_id}:
+        registered = registry.get(party)
+        if registered is None or not registered.usable_at(now):
+            raise InvalidSubjectToken(
+                "subject_token is not valid", reason_code="subject_party_inactive"
+            )
+
     # Entitlement before anything else is said about the request. Checking the
     # actor token first gave a caller with no right to the subject token a
     # different answer for a live token than for a dead one.
@@ -274,7 +288,7 @@ def validate_exchange(
                 reason_code="actor_token_mismatch",
             )
 
-    if not actor.active:
+    if not actor.usable_at(now):
         raise InvalidSubjectToken("subject_token is not valid", reason_code="actor_inactive")
 
     previous = _actor_chain_of(subject)
@@ -314,22 +328,31 @@ def validate_exchange(
     # Resolved before the hop proof is looked at, so that a mistyped target does
     # not cost the delegator's single-use signature.
     if resource is not None and audience is not None and resource != audience:
-        raise InvalidTarget("resource and audience disagree; send only one")
+        raise InvalidTarget(
+            "resource and audience disagree; send only one", reason_code="target_ambiguous"
+        )
     target = resource if resource is not None else audience
     allowed = tuple(settings.resource_audiences)
     if target is None:
         raise InvalidTarget(
             "an exchange must name the resource the new token is for; the subject "
-            "token's audience is not reused"
+            "token's audience is not reused",
+            reason_code="target_missing",
         )
     if target not in allowed:
         raise InvalidTarget("unknown resource")
     # Opt-in tightening: when a client declares which audiences it may call, it is
-    # held to that list. Left empty, any configured audience is permitted, which
-    # is the behaviour before this existed -- so an existing registry keeps
-    # working, and a careful one can be narrowed.
-    if actor.may_target_audiences and target not in actor.may_target_audiences:
-        raise InvalidTarget("unknown resource")
+    # held to that list. With no list written, any configured audience is
+    # permitted, which is the behaviour before this existed -- so an existing
+    # registry keeps working, and a careful one can be narrowed.
+    strict = settings.require_audience_entitlements
+    if not actor.may_target(target, strict=strict):
+        raise InvalidTarget("unknown resource", reason_code="target_not_entitled")
+    # A client exchanging a token it holds itself is asking for a token of its
+    # own by another door, so the limit on that door applies as well. Without
+    # this a client held to one resource reached any other in two requests.
+    if subject.client_id == actor.client_id and not actor.may_request(target, strict=strict):
+        raise InvalidTarget("unknown resource", reason_code="target_not_entitled")
 
     # --- the hop proof -------------------------------------------------------
     # Who must have signed is decided by the chain, never by the request: for the
@@ -339,6 +362,7 @@ def validate_exchange(
     assertion: DelegationAssertion | None = None
     chain_hash: str | None = None
     depth_limit: int | None = None
+    resource_limit: frozenset[str] | None = subject.resource_limit
 
     if settings.require_delegation_assertions:
         if jti_cache is None or assertion_store is None:
@@ -349,6 +373,8 @@ def validate_exchange(
             expected_delegatee=actor.client_id,
             expected_subject=subject.subject,
             expected_parent_hash=subject.chain_hash,
+            expected_token_jti=subject.jti,
+            target=target,
             registry=registry,
             settings=settings,
             now=now,
@@ -366,6 +392,15 @@ def validate_exchange(
             )
         depth_limit = effective_cap
         chain_hash = link_hash(subject.chain_hash, assertion.raw)
+        # Where the authority may go narrows down a chain as scope and depth do:
+        # what an earlier delegator allowed, a later one cannot widen by saying
+        # nothing. The assertion's own list was checked when it was verified.
+        if assertion.resources is not None:
+            resource_limit = (
+                assertion.resources
+                if resource_limit is None
+                else resource_limit & assertion.resources
+            )
     elif delegation_assertion is not None:
         # Refuse rather than ignore: silently discarding a proof the client went
         # to the trouble of producing is how a misconfiguration goes unnoticed.
@@ -374,6 +409,9 @@ def validate_exchange(
             "not accept one",
             reason_code="delegation_not_configured",
         )
+
+    if resource_limit is not None and target not in resource_limit:
+        raise InvalidDelegation("delegation_resource_not_granted")
 
     granted = _narrow_scope(actor, subject, scope, assertion=assertion)
 
@@ -392,4 +430,5 @@ def validate_exchange(
         assertion=assertion,
         chain_hash=chain_hash,
         depth_limit=depth_limit,
+        resource_limit=resource_limit,
     )

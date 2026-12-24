@@ -17,11 +17,14 @@ an operator would:
 6. runs the offline verifier as **another separate process**, giving it the
    registry file as its trust anchor, the token and the service's keys;
 7. tampers with one assertion and runs the verifier again;
-8. rewrites a record without touching any signature, and runs the verifier
+8. rewrites a record's audience without touching any signature, which the
+   delegator's own signature catches, because the delegator said where its
+   authority could be taken;
+9. rewrites a record's expiry, which no delegator signs, and runs the verifier
    with and without the token.
 
-Exit status is 0 only if the genuine bundle verifies, the tampered one does not,
-and the rewritten one is caught exactly when the token is supplied. Nothing is
+Exit status is 0 only if the genuine bundle verifies, the tampered ones do not,
+and the rewritten expiry is caught exactly when the token is supplied. Nothing is
 left running, and everything it writes goes to a temporary directory that is
 printed at the end.
 
@@ -43,6 +46,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -65,29 +69,51 @@ PARTIES = ("agent", "frontend", "backend")
 def prepare(registry_dir: Path, keys_dir: Path) -> dict[str, Party]:
     """Step 1: three keypairs, and a registry of the public halves."""
     parties = {name: Party(name) for name in PARTIES}
+    # Every identity has someone who answers for it, a reason to exist, someone
+    # else who approved it, and a date by which it has to be looked at again.
+    review_by = (datetime.now(UTC) + timedelta(days=90)).date().isoformat()
     registry = {
         "clients": {
             "agent": {
                 "name": "Reconciliation agent",
                 "kind": "agent",
+                "owner": "finance-operations",
+                "purpose": "Nightly stock reconciliation",
+                "approved_by": "identity-governance",
+                "valid_until": review_by,
                 "allowed_scopes": ["inventory.read", "inventory.write"],
                 "max_delegation_depth": 0,
+                # It starts chains at the inventory API and nowhere else.
+                "may_request_audiences": [R1],
                 "jwks": [parties["agent"].public_jwk()],
             },
             "frontend": {
                 "name": "Inventory API",
                 "kind": "service",
+                "owner": "inventory-platform",
+                "purpose": "Serves stock levels; calls the orders service",
+                "approved_by": "identity-governance",
+                "valid_until": review_by,
                 "allowed_scopes": ["inventory.read", "inventory.write"],
                 "max_delegation_depth": 4,
                 "serves_audiences": [R1],
+                "may_target_audiences": [R2],
+                # A resource server looks up the tokens presented to it, only.
+                "may_introspect_audiences": [R1],
                 "jwks": [parties["frontend"].public_jwk()],
             },
             "backend": {
                 "name": "Orders service",
                 "kind": "service",
+                "owner": "orders-platform",
+                "purpose": "Serves orders; calls billing",
+                "approved_by": "identity-governance",
+                "valid_until": review_by,
                 "allowed_scopes": ["inventory.read"],
                 "max_delegation_depth": 4,
                 "serves_audiences": [R2],
+                "may_target_audiences": [R3],
+                "may_introspect_audiences": [R2],
                 "jwks": [parties["backend"].public_jwk()],
             },
         }
@@ -190,8 +216,17 @@ def build_chain(base: str, parties: dict[str, Party], workdir: Path) -> Path:
     r = exchange(frontend, t1, R2, None)
     print(f"4. exchange WITHOUT a hop proof        -> HTTP {r.status_code} {r.json().get('error')}")
 
+    # The agent says which token it is delegating and where it may be taken.
     hop1 = agent.delegate(
-        settings, to="frontend", subject="agent", scope="inventory.read", parent_hash=None
+        settings,
+        to="frontend",
+        subject="agent",
+        scope="inventory.read",
+        parent_hash=None,
+        token=t1,
+        # Everywhere this authority may ever go, not only the next stop: a
+        # later delegator can narrow the list and cannot add to it.
+        resource=[R2, R3],
     )
     r = exchange(frontend, t1, R2, hop1)
     r.raise_for_status()
@@ -207,6 +242,8 @@ def build_chain(base: str, parties: dict[str, Party], workdir: Path) -> Path:
         subject="agent",
         scope="inventory.read",
         parent_hash=claims_of(t2)["chain_hash"],
+        token=t2,
+        resource=R3,
     )
     r = exchange(backend, t2, R3, hop2)
     r.raise_for_status()
@@ -263,25 +300,40 @@ def audit(bundle_path: Path, registry_path: Path, issuer: str) -> bool:
     print("\n10. The same bundle with one assertion's scope widened by hand:\n")
     print(_indented(bad.stdout or bad.stderr))
 
-    # No signature is touched this time: only the server's own account of the
-    # newest token. The delegators signed nothing about where it may be used.
+    # No signature is touched from here on: only the server's own account of
+    # the newest token. First, where it could be used. The frontend said where
+    # its authority might be taken when it delegated, so this is caught by the
+    # delegator's own signature, with no token needed.
+    elsewhere = json.loads(bundle_path.read_text(encoding="utf-8"))
+    elsewhere["hops"][0]["audience"] = "https://api.example.com/payments"
+    elsewhere_path = bundle_path.with_name("bundle-readdressed.json")
+    elsewhere_path.write_text(json.dumps(elsewhere, indent=2), encoding="utf-8")
+    readdressed = _verify(elsewhere_path, registry_path, issuer)
+    print("\n11. The newest record's audience rewritten, every signature left alone.")
+    print("    The delegator had signed where its authority could go:\n")
+    print(_indented(readdressed.stdout or readdressed.stderr))
+
+    # Then, when it stopped being valid. No delegator signs that; the service
+    # does, in the token.
     rewritten = json.loads(bundle_path.read_text(encoding="utf-8"))
-    rewritten["hops"][0]["audience"] = "https://api.example.com/payments"
+    ends = datetime.fromisoformat(rewritten["hops"][0]["expires_at"]) - timedelta(seconds=120)
+    rewritten["hops"][0]["expires_at"] = ends.isoformat()
     rewritten_path = bundle_path.with_name("bundle-rewritten.json")
     rewritten_path.write_text(json.dumps(rewritten, indent=2), encoding="utf-8")
 
     unnoticed = _verify(rewritten_path, registry_path, issuer)
     noticed = _verify(rewritten_path, registry_path, issuer, token=token_path)
-    print("\n11. The newest record's audience rewritten, every signature left alone.")
+    print("\n12. The newest record's expiry moved two minutes earlier.")
     print(
         f"    Without the token: {'PASS' if unnoticed.returncode == 0 else 'FAIL'}"
-        " - no delegator signed the audience."
+        " - no delegator signs when a token expires."
     )
     print("    With the token the service signed:\n")
     print(_indented(noticed.stdout or noticed.stderr))
     return (
         genuine.returncode == 0
         and bad.returncode == 1
+        and readdressed.returncode == 1
         and unnoticed.returncode == 0
         and noticed.returncode == 1
     )

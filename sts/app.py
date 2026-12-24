@@ -33,7 +33,13 @@ from .clientauth import authenticate_client
 from .clients import Client, ClientRegistry
 from .config import TOKEN_EXCHANGE_GRANT, Settings
 from .delegation import AssertionStore, release_delegation_assertion
-from .errors import InvalidRequest, OAuthError, TemporarilyUnavailable, UnsupportedGrantType
+from .errors import (
+    InvalidRequest,
+    InvalidTarget,
+    OAuthError,
+    TemporarilyUnavailable,
+    UnsupportedGrantType,
+)
 from .evidence import build_bundle
 from .exchange import validate_exchange
 from .keystore import KeyStore
@@ -250,7 +256,10 @@ def create_app(
         )
     if registry is None:
         registry = (
-            ClientRegistry.from_file(settings.client_registry_path)
+            ClientRegistry.from_file(
+                settings.client_registry_path,
+                require_governance=settings.require_client_governance,
+            )
             if settings.client_registry_path
             else ClientRegistry.empty()
         )
@@ -289,6 +298,29 @@ def create_app(
     app.state.settings = settings
     app.state.keystore = keystore
     app.state.registry = registry
+
+    # A list that names a resource this server does not serve limits nothing and
+    # refuses everything, and on the wire that looks like any other refusal. It
+    # is nearly always a typing mistake, so say so once, where an operator looks.
+    configured = set(settings.resource_audiences)
+    for known_id in registry.client_ids():
+        known = registry.get(known_id)
+        if known is None:  # unreachable: the id came from the registry
+            continue
+        for field, named in (
+            ("serves_audiences", known.serves_audiences),
+            ("may_request_audiences", known.may_request_audiences or frozenset()),
+            ("may_target_audiences", known.may_target_audiences or frozenset()),
+            ("may_introspect_audiences", known.may_introspect_audiences),
+        ):
+            for stray in sorted(named - configured):
+                logger.warning(
+                    "registry: client %s lists %s in %s, which is not one of this server's "
+                    "resource audiences",
+                    known_id,
+                    repr(stray),
+                    field,
+                )
     app.state.jti_cache = jti_cache
     app.state.token_store = token_store
     app.state.assertion_store = assertion_store
@@ -420,6 +452,10 @@ def create_app(
 
         granted = resolve_scope(client, scope)
         audience = resolve_audience(settings, resource)
+        # The same answer as for a resource that does not exist: a client is not
+        # told which resources there are that it may not have.
+        if not client.may_request(audience, strict=settings.require_audience_entitlements):
+            raise InvalidTarget("unknown resource", reason_code="target_not_entitled")
         access_token, record = issue_access_token(
             settings=settings,
             keystore=keystore,
@@ -512,6 +548,7 @@ def create_app(
                 audience=request.audience,
                 chain_hash=request.chain_hash,
                 depth_limit=request.depth_limit,
+                resource_limit=request.resource_limit,
                 now=now,
             )
         except OAuthError:
@@ -558,7 +595,9 @@ def create_app(
         client_assertion_type: Annotated[str | None, Form()] = None,
         client_id: Annotated[str | None, Form()] = None,
     ) -> JSONResponse:
-        """RFC 7662 introspection, restricted to the token's own client.
+        """RFC 7662 introspection, restricted to the token's own client and to
+        clients the registry lets read it: by the resource it is addressed to
+        (``may_introspect_audiences``) or globally (``may_introspect``).
 
         A client that is neither the token's owner nor explicitly allowed to
         introspect gets ``{"active": false}`` rather than an error. RFC 7662 §2.2
@@ -569,9 +608,7 @@ def create_app(
         caller = _authenticate(request, client_assertion, client_assertion_type, client_id)
 
         record = lookup_token(token or "", settings=settings, keystore=keystore, store=token_store)
-        if record is not None and not (
-            record.client_id == caller.client_id or caller.may_introspect
-        ):
+        if record is not None and not caller.may_read(record.client_id, record.audience):
             audit.info(
                 "introspection_denied caller=%s owner=%s", caller.client_id, record.client_id
             )
@@ -632,7 +669,8 @@ def create_app(
         keys obtained somewhere other than this server.
 
         Authorisation is the introspection rule: the client the token was issued
-        to, or one flagged ``may_introspect``. Everyone else gets the same answer
+        to, one whose ``may_introspect_audiences`` names the resource the token is
+        addressed to, or one flagged ``may_introspect``. Everyone else gets the same answer
         as for a token that does not exist, so the endpoint cannot be used to
         discover whose chain a token belongs to.
 
@@ -645,7 +683,7 @@ def create_app(
         caller = _authenticate(request, client_assertion, client_assertion_type, client_id)
 
         record = lookup_token(token or "", settings=settings, keystore=keystore, store=token_store)
-        if record is None or not (record.client_id == caller.client_id or caller.may_introspect):
+        if record is None or not caller.may_read(record.client_id, record.audience):
             if record is not None:
                 audit.info("evidence_denied caller=%s owner=%s", caller.client_id, record.client_id)
             raise InvalidRequest("token is not valid", reason_code="evidence_not_available")

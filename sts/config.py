@@ -104,6 +104,26 @@ class Settings(BaseSettings):
     #: model rather than presented as a neutral option.
     require_delegation_assertions: bool = True
 
+    #: Whether a hop assertion must name the token it delegates (``dlg.token_jti``).
+    #: A delegator may always include it, and then it is enforced. Off by
+    #: default so that assertions written before the member existed keep
+    #: working; without it a first-hop assertion can be spent on any token the
+    #: delegator holds for that subject.
+    require_token_bound_delegation: bool = False
+
+    #: Whether an *absent* ``may_request_audiences`` or ``may_target_audiences``
+    #: means "none" instead of "any". (A list that is written is always the
+    #: list, and an empty one always means none.) Off by default, which is the
+    #: behaviour before those lists existed: a client is limited only once
+    #: somebody writes its list. On, the registry is an allow-list and a client
+    #: with no list can obtain no token.
+    require_audience_entitlements: bool = False
+
+    #: Whether every client in the registry must record an owner, a purpose and
+    #: an approver. The server cannot verify them; it can refuse to run without
+    #: them.
+    require_client_governance: bool = False
+
     #: Upper bounds on recorded issued tokens, so revocation stays possible.
     token_store_max: int = 50_000
     token_store_max_per_client: int = 2_000
@@ -114,6 +134,11 @@ class Settings(BaseSettings):
         self._validate_alg()
         self._validate_audiences()
         self._validate_key_timings()
+        if self.require_token_bound_delegation and not self.require_delegation_assertions:
+            raise ValueError(
+                "require_token_bound_delegation needs require_delegation_assertions: an "
+                "assertion that is not required cannot be required to name its token"
+            )
         return self
 
     def _validate_alg(self) -> None:

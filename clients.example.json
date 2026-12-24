@@ -11,17 +11,28 @@
     "'kid' is whatever the client puts in its assertion header. The RFC 7638 thumbprint",
     "is used here and is a good choice; the server only requires it to be unique per client.",
     "Unknown fields are refused, so a misspelt one cannot be silently ignored.",
+    "owner, purpose, approved_by and valid_until say who answers for an identity, why it exists,",
+    "who approved it and when it stops working. `python -m sts.review <file>` reports on them.",
+    "A may_request_audiences or may_target_audiences list that is absent means any resource;",
+    "one that is written is the list, and an empty one means none.",
     "docs/operating.md describes every field."
   ],
   "clients": {
     "inventory-agent": {
       "name": "Inventory reconciliation agent",
       "kind": "agent",
+      "owner": "finance-operations",
+      "purpose": "Nightly stock reconciliation",
+      "approved_by": "identity-governance",
+      "valid_until": "2027-06-30",
       "allowed_scopes": [
         "inventory.read"
       ],
       "max_delegation_depth": 0,
       "active": true,
+      "may_request_audiences": [
+        "https://api.example.com/inventory"
+      ],
       "jwks": [
         {
           "crv": "P-256",
@@ -37,6 +48,10 @@
     "inventory-api": {
       "name": "Inventory service: receives the agent's token and may call onward",
       "kind": "service",
+      "owner": "inventory-platform",
+      "purpose": "Serves stock levels and calls the orders service",
+      "approved_by": "identity-governance",
+      "valid_until": "2027-06-30",
       "allowed_scopes": [
         "inventory.read"
       ],
@@ -48,6 +63,7 @@
         "https://api.example.com/orders"
       ],
       "active": true,
+      "may_request_audiences": [],
       "jwks": [
         {
           "crv": "P-256",
@@ -63,15 +79,22 @@
     "orders-api": {
       "name": "Orders service: a resource server, so it may introspect",
       "kind": "service",
+      "owner": "orders-platform",
+      "purpose": "Serves orders",
+      "approved_by": "identity-governance",
+      "valid_until": "2027-06-30",
       "allowed_scopes": [
         "inventory.read"
       ],
-      "max_delegation_depth": 2,
+      "max_delegation_depth": 0,
       "serves_audiences": [
         "https://api.example.com/orders"
       ],
-      "may_introspect": true,
       "active": true,
+      "may_introspect_audiences": [
+        "https://api.example.com/orders"
+      ],
+      "may_request_audiences": [],
       "jwks": [
         {
           "crv": "P-256",
@@ -87,9 +110,14 @@
     "decommissioned-bot": {
       "name": "Retired bot, kept to show deactivation",
       "kind": "agent",
+      "owner": "finance-operations",
+      "purpose": "Replaced by inventory-agent",
+      "approved_by": "identity-governance",
+      "valid_until": "2026-09-30",
       "allowed_scopes": [],
       "max_delegation_depth": 0,
       "active": false,
+      "may_request_audiences": [],
       "jwks": [
         {
           "crv": "P-256",

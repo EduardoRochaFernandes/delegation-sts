@@ -134,7 +134,11 @@ def test_the_example_registry_in_the_repository_loads() -> None:
 
     assert len(registry) == 4
     assert registry.get("decommissioned-bot").active is False
-    assert registry.get("orders-api").may_introspect is True
+    orders = registry.get("orders-api")
+    # Limited to the resource it serves; the global flag is no longer the example.
+    assert orders.may_introspect is False
+    assert orders.may_introspect_audiences == orders.serves_audiences
+    assert all(registry.get(client_id).owner for client_id in registry.client_ids())
     for entry in json.loads(example.read_text(encoding="utf-8"))["clients"].values():
         for jwk in entry["jwks"]:
             assert not PRIVATE_JWK_MEMBERS & set(jwk), "the example ships private key material"

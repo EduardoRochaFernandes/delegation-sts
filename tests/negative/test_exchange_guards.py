@@ -262,6 +262,9 @@ def test_the_hard_ceiling_bounds_a_registry_that_allows_too_much(world) -> None:
     greedy = RegisteredClient(client_id="greedy")
     registry = _registry(
         agent=agent.registry_entry(allowed_scopes=["read"], max_delegation_depth=0),
+        # The holder of the hand-built token below. It has to be a registered
+        # client: an exchange is refused when the token's holder is not usable.
+        hop0=RegisteredClient(client_id="hop0").registry_entry(allowed_scopes=["read"]),
         greedy=greedy.registry_entry(
             allowed_scopes=["read"],
             max_delegation_depth=50,

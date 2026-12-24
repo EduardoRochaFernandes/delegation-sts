@@ -132,6 +132,10 @@ class DelegationAssertion:
     expires_at: datetime
     #: The assertion exactly as presented, kept so the digest can be recomputed.
     raw: str
+    #: The one token the delegator said this was for, when it said so.
+    token_jti: str | None = None
+    #: Where the delegator said the delegatee may take it, when it said so.
+    resources: frozenset[str] | None = None
 
     def digest(self) -> str:
         return assertion_digest(self.raw)
@@ -238,6 +242,8 @@ def verify_delegation_assertion(
     registry: ClientRegistry,
     settings: Settings,
     now: datetime,
+    expected_token_jti: str | None = None,
+    target: str | None = None,
 ) -> DelegationAssertion:
     """Verify one hop, or raise. Does **not** mark the assertion as used.
 
@@ -279,7 +285,7 @@ def verify_delegation_assertion(
         raise InvalidDelegation("delegation_wrong_delegator")
 
     delegator: Client | None = registry.get(issuer)
-    if delegator is None or not delegator.active:
+    if delegator is None or not delegator.usable_at(now):
         raise InvalidDelegation("delegation_delegator_unknown")
 
     key = next((k for k in delegator.jwks.keys if k.kid == kid), None)
@@ -326,6 +332,36 @@ def verify_delegation_assertion(
     if (parent_hash or None) != (expected_parent_hash or None):
         raise InvalidDelegation("delegation_parent_hash_mismatch")
 
+    # `parent_hash` ties an assertion to a place in a chain. On a first hop that
+    # place is "the beginning", which every token the delegator holds for this
+    # subject shares, so the assertion could be spent on any of them. Naming the
+    # token closes that, and the delegator is the one who knows which it meant.
+    token_jti = grant.get("token_jti")
+    if token_jti is not None:
+        if not isinstance(token_jti, str) or not token_jti:
+            raise InvalidDelegation("delegation_token_jti_shape")
+        if token_jti != expected_token_jti:
+            raise InvalidDelegation("delegation_token_mismatch")
+    elif settings.require_token_bound_delegation:
+        raise InvalidDelegation("delegation_token_binding_required")
+
+    # Scope and depth say how much authority and how far. This says where: the
+    # resources the delegatee may aim the new token at. Without it that was
+    # limited only by the registry, which the delegator does not write.
+    resources: frozenset[str] | None = None
+    raw_resource = grant.get("resource")
+    if raw_resource is not None:
+        named = [raw_resource] if isinstance(raw_resource, str) else raw_resource
+        if (
+            not isinstance(named, list)
+            or not named
+            or not all(isinstance(item, str) and item for item in named)
+        ):
+            raise InvalidDelegation("delegation_resource_shape")
+        resources = frozenset(named)
+        if target not in resources:
+            raise InvalidDelegation("delegation_resource_not_granted")
+
     expires_at = _numeric(verified, "exp")
     skew = timedelta(seconds=settings.clock_skew_seconds)
     if expires_at <= now - skew:
@@ -357,6 +393,8 @@ def verify_delegation_assertion(
         issued_at=issued_at,
         expires_at=expires_at,
         raw=assertion,
+        token_jti=token_jti,
+        resources=resources,
     )
 
 

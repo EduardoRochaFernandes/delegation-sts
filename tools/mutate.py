@@ -63,6 +63,7 @@ VERIFIER = "verifier/verify_chain.py"
 DELEGATION = "sts/delegation.py"
 EXCHANGE = "sts/exchange.py"
 APP = "sts/app.py"
+CLIENTS = "sts/clients.py"
 
 MUTATIONS: dict[str, list[Mutation]] = {
     "verifier": [
@@ -528,6 +529,44 @@ MUTATIONS: dict[str, list[Mutation]] = {
             "    result.bound = bool(result.server_signed)",
         ),
         Mutation(
+            "hop-was-made-from-the-token-named",
+            VERIFIER,
+            "            if named_token is not None and named_token != previous_jti:",
+            "            if False:",
+        ),
+        Mutation(
+            "token-went-where-the-delegator-allowed",
+            VERIFIER,
+            '            if allowed_resources is not None and hop.get("audience") not in'
+            " allowed_resources:",
+            "            if False:",
+        ),
+        Mutation(
+            "destination-limit-only-narrows-down-a-chain",
+            VERIFIER,
+            "                    set(named) if allowed_resources is None else allowed_resources"
+            " & set(named)",
+            "                    set(named)",
+        ),
+        Mutation(
+            "destination-is-a-list-of-strings",
+            VERIFIER,
+            "                    or not all(isinstance(item, str) and item for item in named)",
+            "                    or False",
+        ),
+        Mutation(
+            "registration-had-not-ended",
+            VERIFIER,
+            "                if ended is not None and issued >= ended:",
+            "                if False:",
+        ),
+        Mutation(
+            "a-bare-end-date-includes-its-day-for-the-verifier",
+            VERIFIER,
+            "    return datetime(day.year, day.month, day.day, tzinfo=UTC) + timedelta(days=1)",
+            "    return datetime(day.year, day.month, day.day, tzinfo=UTC)",
+        ),
+        Mutation(
             "hash-separator",
             VERIFIER,
             'material = f"{previous}{_HASH_SEPARATOR}{_assertion_digest(assertion_jwt)}"',
@@ -576,7 +615,7 @@ MUTATIONS: dict[str, list[Mutation]] = {
         Mutation(
             "dlg-delegator-active",
             DELEGATION,
-            "    if delegator is None or not delegator.active:",
+            "    if delegator is None or not delegator.usable_at(now):",
             "    if False:",
         ),
         Mutation(
@@ -757,16 +796,14 @@ MUTATIONS: dict[str, list[Mutation]] = {
         Mutation(
             "export-ownership-check",
             APP,
-            "        if record is None or not (record.client_id == caller.client_id"
-            " or caller.may_introspect):",
+            "        if record is None or not caller.may_read(record.client_id, record.audience):",
             "        if record is None:",
         ),
         Mutation(
             "export-introspection-flag",
-            APP,
-            "        if record is None or not (record.client_id == caller.client_id"
-            " or caller.may_introspect):",
-            "        if record is None or not (record.client_id == caller.client_id):",
+            CLIENTS,
+            "            or self.may_introspect\n",
+            "            or False\n",
         ),
         Mutation(
             "audit-line-is-one-line",
@@ -793,6 +830,226 @@ MUTATIONS: dict[str, list[Mutation]] = {
             '            "live_tokens": token_store.purge(now) * 0 + len(token_store),',
         ),
     ],
+    "governance": [
+        Mutation(
+            "request-entitlement-is-enforced",
+            APP,
+            "        if not client.may_request(audience, strict=settings.require_audience_"
+            "entitlements):",
+            "        if False:",
+        ),
+        Mutation(
+            "request-list-is-an-allow-list",
+            CLIENTS,
+            "        return audience in self.may_request_audiences",
+            "        return True",
+        ),
+        Mutation(
+            "request-list-unwritten-is-none-when-strict",
+            CLIENTS,
+            "        if self.may_request_audiences is None:\n            return not strict",
+            "        if self.may_request_audiences is None:\n            return True",
+        ),
+        Mutation(
+            "target-entitlement-is-enforced",
+            EXCHANGE,
+            "    if not actor.may_target(target, strict=strict):",
+            "    if False:",
+        ),
+        Mutation(
+            "target-list-is-an-allow-list",
+            CLIENTS,
+            "        return audience in self.may_target_audiences",
+            "        return True",
+        ),
+        Mutation(
+            "target-list-unwritten-is-none-when-strict",
+            CLIENTS,
+            "        if self.may_target_audiences is None:\n            return not strict",
+            "        if self.may_target_audiences is None:\n            return True",
+        ),
+        Mutation(
+            "an-empty-list-is-not-an-absent-one",
+            CLIENTS,
+            "    if entry.get(field) is None:\n        return None\n    return _build_audiences(",
+            "    if not entry.get(field):\n        return None\n    return _build_audiences(",
+        ),
+        Mutation(
+            "own-token-exchange-honours-the-request-limit",
+            EXCHANGE,
+            "    if subject.client_id == actor.client_id and not actor.may_request(target,"
+            " strict=strict):",
+            "    if False:",
+        ),
+        Mutation(
+            "chain-stops-when-its-subject-or-holder-has-ended",
+            EXCHANGE,
+            "        if registered is None or not registered.usable_at(now):",
+            "        if False:",
+        ),
+        Mutation(
+            "destination-limit-is-carried-down-the-chain",
+            EXCHANGE,
+            "    resource_limit: frozenset[str] | None = subject.resource_limit",
+            "    resource_limit: frozenset[str] | None = None",
+        ),
+        Mutation(
+            "destination-limit-only-narrows",
+            EXCHANGE,
+            "                else resource_limit & assertion.resources",
+            "                else assertion.resources",
+        ),
+        Mutation(
+            "destination-limit-is-enforced",
+            EXCHANGE,
+            "    if resource_limit is not None and target not in resource_limit:",
+            "    if False:",
+        ),
+        Mutation(
+            "token-binding-needs-assertions",
+            "sts/config.py",
+            "        if self.require_token_bound_delegation and not"
+            " self.require_delegation_assertions:",
+            "        if False:",
+        ),
+        Mutation(
+            "same-party-however-it-is-written",
+            CLIENTS,
+            '        return " ".join(unicodedata.normalize("NFKC", name).casefold().split())',
+            "        return name.casefold()",
+        ),
+        Mutation(
+            "a-bare-end-date-includes-its-day",
+            CLIENTS,
+            "    return datetime(day.year, day.month, day.day, tzinfo=UTC) + timedelta(days=1)",
+            "    return datetime(day.year, day.month, day.day, tzinfo=UTC)",
+        ),
+        Mutation(
+            "a-member-written-twice-is-refused",
+            CLIENTS,
+            "        if name in seen:",
+            "        if False:",
+        ),
+        Mutation(
+            "a-resource-has-no-whitespace",
+            CLIENTS,
+            "        if not audience.isprintable() or any(ch.isspace() for ch in audience):",
+            "        if False:",
+        ),
+        Mutation(
+            "governance-requirement-reaches-the-server",
+            APP,
+            "                require_governance=settings.require_client_governance,",
+            "                require_governance=False,",
+        ),
+        Mutation(
+            "introspection-entitlement-is-enforced",
+            APP,
+            "        if record is not None and not caller.may_read(record.client_id,"
+            " record.audience):",
+            "        if False:",
+        ),
+        Mutation(
+            "holder-may-read-its-own-token",
+            CLIENTS,
+            "            holder == self.client_id\n",
+            "            False\n",
+        ),
+        Mutation(
+            "read-by-audience-is-granted",
+            CLIENTS,
+            "            or audience in self.may_introspect_audiences\n",
+            "            or False\n",
+        ),
+        Mutation(
+            "read-by-audience-is-only-that-audience",
+            CLIENTS,
+            "            or audience in self.may_introspect_audiences\n",
+            "            or bool(self.may_introspect_audiences)\n",
+        ),
+        Mutation(
+            "registration-ends",
+            CLIENTS,
+            "        return self.active and (self.valid_until is None or now < self.valid_until)",
+            "        return self.active",
+        ),
+        Mutation(
+            "expired-client-cannot-authenticate",
+            "sts/clientauth.py",
+            "    if client is None or not client.usable_at(now):",
+            "    if client is None or not client.active:",
+        ),
+        Mutation(
+            "expired-delegator-cannot-delegate",
+            DELEGATION,
+            "    if delegator is None or not delegator.usable_at(now):",
+            "    if delegator is None or not delegator.active:",
+        ),
+        Mutation(
+            "expired-actor-cannot-exchange",
+            EXCHANGE,
+            "    if not actor.usable_at(now):",
+            "    if not actor.active:",
+            equivalent="the actor has just authenticated, and authentication refuses a client "
+            "past its end date. Kept so the exchange does not depend on the order of two calls.",
+        ),
+        Mutation(
+            "owner-is-not-approver",
+            CLIENTS,
+            "    if owner and approved_by and _same_party(owner, approved_by):",
+            "    if False:",
+        ),
+        Mutation(
+            "owner-is-not-approver-whatever-the-case",
+            CLIENTS,
+            "    if owner and approved_by and _same_party(owner, approved_by):",
+            "    if owner and approved_by and owner == approved_by:",
+        ),
+        Mutation(
+            "governance-can-be-required",
+            CLIENTS,
+            "        if require_governance:",
+            "        if False:",
+        ),
+        Mutation(
+            "governance-requirement-reaches-files",
+            CLIENTS,
+            "        return cls.from_mapping(data, require_governance=require_governance)",
+            "        return cls.from_mapping(data)",
+        ),
+        Mutation(
+            "assertion-is-for-the-token-it-names",
+            DELEGATION,
+            "        if token_jti != expected_token_jti:",
+            "        if False:",
+        ),
+        Mutation(
+            "token-binding-shape",
+            DELEGATION,
+            "        if not isinstance(token_jti, str) or not token_jti:",
+            "        if False:",
+            equivalent="paired with assertion-is-for-the-token-it-names: a value that is not a "
+            "non-empty string equals no token identifier, so the comparison refuses it.",
+        ),
+        Mutation(
+            "token-binding-can-be-required",
+            DELEGATION,
+            "    elif settings.require_token_bound_delegation:",
+            "    elif False:",
+        ),
+        Mutation(
+            "assertion-is-for-the-destination-it-names",
+            DELEGATION,
+            "        if target not in resources:",
+            "        if False:",
+        ),
+        Mutation(
+            "destination-is-a-list-of-resources",
+            DELEGATION,
+            "            or not all(isinstance(item, str) and item for item in named)",
+            "            or False",
+        ),
+    ],
 }
 
 TEST_PATHS: dict[str, list[str]] = {
@@ -802,9 +1059,11 @@ TEST_PATHS: dict[str, list[str]] = {
         "tests/unit/test_verifier_audit.py",
         "tests/unit/test_verifier_binding.py",
         "tests/negative/test_properties.py",
+        "tests/negative/test_entitlements.py",
     ],
     "delegation": [
         "tests/negative/test_hop_proof.py",
+        "tests/negative/test_entitlements.py",
         "tests/negative/test_client_auth_attacks.py",
         "tests/negative/test_server_hardening.py",
         "tests/unit/test_verifier.py",
@@ -815,6 +1074,15 @@ TEST_PATHS: dict[str, list[str]] = {
         "tests/negative/test_exchange_attacks.py",
         "tests/negative/test_exchange_guards.py",
         "tests/negative/test_server_hardening.py",
+    ],
+    "governance": [
+        "tests/negative/test_entitlements.py",
+        "tests/unit/test_governance.py",
+        "tests/unit/test_clients.py",
+        "tests/negative/test_evidence_export.py",
+        "tests/negative/test_exchange_guards.py",
+        "tests/unit/test_issuance.py",
+        "tests/negative/test_token_attacks.py",
     ],
     "evidence": [
         "tests/negative/test_evidence_export.py",

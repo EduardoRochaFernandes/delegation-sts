@@ -301,7 +301,7 @@ def _authenticate_claimed(
         raise InvalidClient("client_id_mismatch")
 
     client = registry.get(issuer_claim)
-    if client is None or not client.active:
+    if client is None or not client.usable_at(now):
         # Spend comparable work so latency does not reveal whether the client
         # exists, then reject with the same answer as a bad signature.
         _verify_against_dummy(client_assertion, alg)

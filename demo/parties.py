@@ -67,12 +67,27 @@ class Party:
         return {"client_assertion_type": ASSERTION_TYPE, "client_assertion": assertion}
 
     def delegate(
-        self, settings: Settings, *, to: str, subject: str, scope: str, parent_hash: str | None
+        self,
+        settings: Settings,
+        *,
+        to: str,
+        subject: str,
+        scope: str,
+        parent_hash: str | None,
+        token: str | None = None,
+        resource: str | list[str] | None = None,
     ) -> str:
+        """Sign a hop. ``token`` is the access token being delegated and
+        ``resource`` every resource this authority may reach from here on; both
+        are optional in the protocol, and a careful delegator sets both."""
         now = datetime.now(UTC)
         grant: dict = {"to": to, "scope": scope, "max_depth": 5}
         if parent_hash is not None:
             grant["parent_hash"] = parent_hash
+        if token is not None:
+            grant["token_jti"] = claims_of(token)["jti"]
+        if resource is not None:
+            grant["resource"] = resource
         return jose.encode(
             {"alg": "ES256", "kid": self.kid, "typ": "dlg+jwt"},
             {

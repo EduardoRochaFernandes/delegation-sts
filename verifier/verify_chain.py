@@ -75,6 +75,16 @@ the key that signed it. This is how a client's old and new keys sit in one file
 after a rotation, without the old one signing for ever. If both carry the same
 ``kid``, the one valid at that moment is used.
 
+What a delegator may add
+------------------------
+Two optional members of ``dlg`` are checked when present. ``token_jti`` names
+the one token being delegated, and the hop must have been made from the record
+with that identifier. ``resource`` names every resource the authority may reach
+from that hop on, and the audience of that record and of every later one must
+be among them; a later delegator may narrow the list. Both compare a
+signed statement with a record, which is the server's word unless that record's
+token is supplied too; then both sides of the comparison are signed.
+
 Cycles
 ------
 The server refuses a chain in which a client acts twice, or in which the
@@ -82,11 +92,12 @@ subject of an already delegated token acts on it. Every signature in such a
 chain can be genuine, so the verifier refuses it by the same rule. With the
 registry as trust anchor it also applies each client's ``max_delegation_depth``.
 
-When the trust anchor is the registry file, three of its other facts are used
+When the trust anchor is the registry file, four of its other facts are used
 too: a client the registry marks inactive is not trusted as a signer (pass
 ``--include-inactive`` to audit a chain from before it was disabled), no record
-may give a client a scope the registry does not allow it, and no client may
-stand deeper in a chain than the registry lets it.
+may give a client a scope the registry does not allow it, no client may stand
+deeper in a chain than the registry lets it, and no hop may involve a client
+whose registration (``valid_until``) had ended when the hop's token was issued.
 
 Time, for an audit that happens later
 -------------------------------------
@@ -128,7 +139,7 @@ import json
 import math
 import sys
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -350,6 +361,7 @@ def verify_bundle(
     server_keys: Any = None,
     require_bound: bool = False,
     depth_limits: dict[str, int] | None = None,
+    client_ends: dict[str, datetime] | None = None,
 ) -> Result:
     """Verify every hop in a bundle, oldest first. Always returns a verdict.
 
@@ -373,6 +385,8 @@ def verify_bundle(
         the service signed. For a caller that reads only the verdict.
     :param depth_limits: client id -> the deepest position in a chain at which
         the registry lets that client receive authority.
+    :param client_ends: client id -> the moment the registry says that client's
+        registration ends. A hop that involves it at or after that moment fails.
     """
     result = Result()
     try:
@@ -388,6 +402,7 @@ def verify_bundle(
             server_keys=server_keys,
             require_bound=require_bound,
             depth_limits=depth_limits or {},
+            client_ends=client_ends or {},
         )
     except _Stop:
         pass
@@ -416,6 +431,7 @@ def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
     server_keys: Any = None,
     require_bound: bool = False,
     depth_limits: dict[str, int],
+    client_ends: dict[str, datetime],
 ) -> None:
     version = bundle.get("version") if isinstance(bundle, dict) else None
     # `True == 1` and `1.0 == 1` in Python; a version is the integer 1.
@@ -569,6 +585,7 @@ def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
     depth_ceiling = MAX_CHAIN_DEPTH
     expected_act: dict[str, Any] | None = None
     actors: set[Any] = set()
+    allowed_resources: set[str] | None = None
 
     result.hops.append(
         {
@@ -693,6 +710,55 @@ def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
                     f"{hop.get('client_id')!r}",
                     "delegatee mismatch",
                 )
+
+            # When the delegator named the token it was delegating, this hop has
+            # to have been made from that token and no other.
+            named_token = grant.get("token_jti")
+            if named_token is not None and named_token != previous_jti:
+                raise _HopFail(
+                    f"assertion is for token {named_token!r}, but this hop was made from "
+                    f"{previous_jti!r}",
+                    "token mismatch",
+                )
+            # And when it said where the authority may go, that holds from this
+            # hop to the end of the chain: a later delegator can narrow the list
+            # and cannot widen it by leaving it out, as with scope and depth.
+            named_resource = grant.get("resource")
+            if named_resource is not None:
+                named = [named_resource] if isinstance(named_resource, str) else named_resource
+                if (
+                    not isinstance(named, list)
+                    or not named
+                    or not all(isinstance(item, str) and item for item in named)
+                ):
+                    raise _HopFail("assertion's resource is not a list of strings", "bad grant")
+                allowed_resources = (
+                    set(named) if allowed_resources is None else allowed_resources & set(named)
+                )
+            if allowed_resources is not None and hop.get("audience") not in allowed_resources:
+                raise _HopFail(
+                    f"token is addressed to {hop.get('audience')!r}, outside the "
+                    f"{sorted(allowed_resources)} the delegators in this chain allowed",
+                    "audience outside delegation",
+                )
+
+            # A registration that had ended when this token was issued. The
+            # server refuses the delegator, the delegatee and the chain's subject
+            # alike, so a hop that names any of them after its end date is not
+            # one the server made.
+            for role, party in (
+                ("the delegator", delegator),
+                ("the delegatee", hop.get("client_id")),
+                ("the chain's subject", subject),
+            ):
+                ended = client_ends.get(party) if isinstance(party, str) else None
+                if ended is not None and issued >= ended:
+                    raise _HopFail(
+                        f"{role}, {party!r}, had a registration that ended at "
+                        f"{ended.isoformat()}; this token is recorded as issued at "
+                        f"{issued.isoformat()}",
+                        "registration had ended",
+                    )
 
             # The server refuses a chain in which a client acts twice, and one in
             # which the subject of an already delegated token acts on it. Every
@@ -1165,6 +1231,38 @@ def depth_limits_from_registry(registry: Any) -> dict[str, int]:
     return limits
 
 
+def registration_end(value: Any) -> datetime:
+    """The first moment a registration is no longer valid, as the server reads
+    ``valid_until``: a date and time is that moment, UTC unless it says
+    otherwise, and a bare date means the whole of that day. Reimplemented here,
+    like the hash, so the two programs share a rule and not a line of code."""
+    if not isinstance(value, str):
+        raise ValueError(f"valid_until {value!r} is not a string")
+    try:
+        day = date.fromisoformat(value)
+    except ValueError:
+        parsed = datetime.fromisoformat(value)
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+    return datetime(day.year, day.month, day.day, tzinfo=UTC) + timedelta(days=1)
+
+
+def client_ends_from_registry(registry: Any) -> dict[str, datetime]:
+    """client id -> when its registration ends, for the clients that have an end.
+
+    A ``valid_until`` that cannot be read is an error, not an absence: reading
+    it as "no end" would trust a client the file meant to stop trusting.
+    """
+    clients = registry.get("clients") if isinstance(registry, dict) else None
+    ends: dict[str, datetime] = {}
+    for client_id, entry in (clients if isinstance(clients, dict) else {}).items():
+        if isinstance(entry, dict) and "valid_until" in entry:
+            try:
+                ends[client_id] = registration_end(entry["valid_until"])
+            except (ValueError, OverflowError) as exc:
+                raise ValueError(f"{client_id}: valid_until cannot be read: {exc}") from exc
+    return ends
+
+
 def main(argv: list[str] | None = None) -> int:
     # A bundle is somebody else's text. On a console that cannot show a
     # character in it, print an escape and keep the verdict.
@@ -1241,6 +1339,7 @@ def main(argv: list[str] | None = None) -> int:
 
     limits: dict[str, set[str]] | None = None
     depths: dict[str, int] | None = None
+    ends: dict[str, datetime] | None = None
     tokens: list[str] | None = None
     server_keys: Any = None
     issuer = args.issuer.rstrip("/")  # the server drops a trailing slash too
@@ -1262,6 +1361,7 @@ def main(argv: list[str] | None = None) -> int:
             trusted = keys_from_registry(registry, include_inactive=args.include_inactive)
             limits = scope_limits_from_registry(registry)
             depths = depth_limits_from_registry(registry)
+            ends = client_ends_from_registry(registry)
     except (OSError, json.JSONDecodeError, ValueError, RecursionError) as exc:
         print(f"cannot read input: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
@@ -1285,6 +1385,7 @@ def main(argv: list[str] | None = None) -> int:
         server_keys=server_keys,
         require_bound=args.require_bound,
         depth_limits=depths,
+        client_ends=ends,
     )
 
     if args.json:

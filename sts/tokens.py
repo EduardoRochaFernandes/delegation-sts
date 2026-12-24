@@ -73,6 +73,10 @@ class IssuedToken:
     #: The smallest ``max_depth`` any assertion in this chain permitted. Carried
     #: forward so a later delegator cannot widen what an earlier one allowed.
     depth_limit: int | None = None
+    #: The resources every delegator so far allowed this authority to reach,
+    #: intersected. ``None`` while no delegator has named any. Carried forward
+    #: like the depth limit, and for the same reason.
+    resource_limit: frozenset[str] | None = None
     #: The ``jti`` this token was derived from, for a token obtained by exchange.
     #: Revocation is checked along this link, so revoking a token also withdraws
     #: everything delegated from it -- without it, revoking the token at the root
@@ -269,14 +273,16 @@ def resolve_audience(settings: Settings, resource: str | None) -> str:
     if not allowed:
         raise InvalidTarget(
             "this authorization server has no resource audiences configured, so it "
-            "cannot issue an access token; set STS_RESOURCE_AUDIENCES"
+            "cannot issue an access token; set STS_RESOURCE_AUDIENCES",
+            reason_code="target_none_configured",
         )
     if resource is None:
         if len(allowed) == 1:
             return allowed[0]
         raise InvalidTarget(
             "the resource parameter is required because this server serves more than "
-            "one resource audience"
+            "one resource audience",
+            reason_code="target_missing",
         )
     if resource not in allowed:
         raise InvalidTarget("unknown resource")
@@ -328,6 +334,7 @@ def issue_exchanged_token(
     audience: str,
     chain_hash: str | None = None,
     depth_limit: int | None = None,
+    resource_limit: frozenset[str] | None = None,
     now: datetime | None = None,
 ) -> tuple[str, IssuedToken]:
     """Mint a delegated token: the subject is preserved, the actor is recorded.
@@ -355,6 +362,7 @@ def issue_exchanged_token(
         act_chain=act_chain,
         chain_hash=chain_hash,
         depth_limit=depth_limit,
+        resource_limit=resource_limit,
         parent_jti=subject.jti,
     )
     try:

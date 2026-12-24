@@ -14,6 +14,7 @@ import json
 import sys
 import tempfile
 import warnings
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from demo.parties import R1, R2, R3, Party, claims_of
@@ -100,7 +101,15 @@ def main() -> int:
 
     print("\n4. The agent signs a delegation to the inventory API, which presents it.")
     hop1 = agent.delegate(
-        settings, to="frontend", subject="agent", scope="inventory.read", parent_hash=None
+        settings,
+        to="frontend",
+        subject="agent",
+        scope="inventory.read",
+        parent_hash=None,
+        token=t1,
+        # Everywhere this authority may ever go, not only the next stop: a
+        # later delegator can narrow the list and cannot add to it.
+        resource=[R2, R3],
     )
     body = frontend.auth(settings) | {
         "grant_type": TOKEN_EXCHANGE_GRANT,
@@ -120,6 +129,8 @@ def main() -> int:
         subject="agent",
         scope="inventory.read",
         parent_hash=c2["chain_hash"],
+        token=t2,
+        resource=R3,
     )
     body = backend.auth(settings) | {
         "grant_type": TOKEN_EXCHANGE_GRANT,
@@ -232,9 +243,20 @@ def main() -> int:
     for failure in forged_result.failures:
         print(f"     {failure}")
 
-    print("\n9. A record rewritten by hand, with every signature left alone:")
+    print("\n9. A record's audience rewritten by hand, every signature left alone:")
+    elsewhere = json.loads(json.dumps(bundle))
+    elsewhere["hops"][0]["audience"] = "https://api.example.com/payments"
+    readdressed = verify_bundle(elsewhere, trusted_keys=trusted, expected_issuer=settings.issuer)
+    print(
+        f"     => {'PASS' if readdressed.ok else 'FAIL'}  (the delegator signed where it could go)"
+    )
+    for failure in readdressed.failures:
+        print(f"     {failure}")
+
+    print("\n10. A record's expiry moved two minutes earlier, which no delegator signs:")
     rewritten = json.loads(json.dumps(bundle))
-    rewritten["hops"][0]["audience"] = "https://api.example.com/payments"
+    ends = datetime.fromisoformat(rewritten["hops"][0]["expires_at"]) - timedelta(seconds=120)
+    rewritten["hops"][0]["expires_at"] = ends.isoformat()
     unnoticed = verify_bundle(rewritten, trusted_keys=trusted, expected_issuer=settings.issuer)
     noticed = verify_bundle(
         rewritten,
@@ -245,13 +267,13 @@ def main() -> int:
     )
     print(
         f"     without the token      => {'PASS' if unnoticed.ok else 'FAIL'}"
-        "  (no delegator signed the audience)"
+        "  (nothing else in the bundle contradicts it)"
     )
     print(f"     with the service's token => {'PASS' if noticed.ok else 'FAIL'}")
     for failure in noticed.failures:
         print(f"     {failure}")
 
-    print("\n10. What this does NOT prove:")
+    print("\n11. What this does NOT prove:")
     print("     What any of these tokens was used for, or whether one was revoked:")
     print("     nobody signs that. And the service's key is the service: whoever holds")
     print("     it can sign a token for any chain the delegators' signatures allow.")
@@ -266,6 +288,7 @@ def main() -> int:
             and result.bound
             and not bad.ok
             and not forged_result.ok
+            and not readdressed.ok
             and unnoticed.ok
             and not noticed.ok
         )

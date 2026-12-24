@@ -105,6 +105,7 @@ def authorization_server_metadata(
         # Also this server's own, so that a client can discover that an exchange
         # needs a signed hop assertion, and what kind (docs/protocol.md).
         doc["delegation_assertion_required"] = settings.require_delegation_assertions
+        doc["delegation_assertion_token_binding_required"] = settings.require_token_bound_delegation
         doc["delegation_assertion_typ"] = "dlg+jwt"
         doc["delegation_assertion_signing_alg_values_supported"] = list(SUPPORTED_SIGNING_ALGS)
         doc["actor_token_types_supported"] = [ACCESS_TOKEN_TYPE, JWT_TOKEN_TYPE]

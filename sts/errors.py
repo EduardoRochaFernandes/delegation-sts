@@ -98,10 +98,10 @@ class InvalidSubjectToken(OAuthError):
 class InvalidTarget(OAuthError):
     """RFC 8707 §2: the requested resource is unknown or ambiguous."""
 
-    def __init__(self, description: str) -> None:
-        super().__init__(
-            "invalid_target", description, status_code=400, reason_code="invalid_target"
-        )
+    def __init__(self, description: str, *, reason_code: str = "target_unknown") -> None:
+        # One answer on the wire for a resource that does not exist and one the
+        # caller may not have; the audit log is where an operator tells them apart.
+        super().__init__("invalid_target", description, status_code=400, reason_code=reason_code)
 
 
 class UnsupportedGrantType(OAuthError):

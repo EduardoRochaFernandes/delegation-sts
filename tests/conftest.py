@@ -127,6 +127,8 @@ class RegisteredClient:
         key: ECKey | RSAKey | None = None,
         now: datetime | None = None,
         lifetime_seconds: int = 240,
+        token_jti: Any = None,
+        resource: Any = None,
     ) -> str:
         """Sign a hop assertion as this client (the delegator).
 
@@ -137,6 +139,10 @@ class RegisteredClient:
         grant: dict[str, Any] = {"to": to, "scope": scope, "max_depth": max_depth}
         if parent_hash is not None:
             grant["parent_hash"] = parent_hash
+        if token_jti is not None:
+            grant["token_jti"] = token_jti
+        if resource is not None:
+            grant["resource"] = resource
         payload: dict[str, Any] = {
             "iss": self.client_id,
             "sub": subject,
