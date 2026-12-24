@@ -769,6 +769,24 @@ MUTATIONS: dict[str, list[Mutation]] = {
             "        if record is None or not (record.client_id == caller.client_id):",
         ),
         Mutation(
+            "audit-line-is-one-line",
+            APP,
+            "        if not message.isprintable():",
+            "        if False:",
+        ),
+        Mutation(
+            "logged-path-is-bounded",
+            APP,
+            "        repr(path[:MAX_LOGGED_PATH]),",
+            "        repr(path),",
+        ),
+        Mutation(
+            "several-workers-serve-nothing",
+            APP,
+            "        return _refusing_app(str(misconfigured))",
+            "        pass",
+        ),
+        Mutation(
             "health-probe-is-read-only",
             APP,
             '            "live_tokens": token_store.live_count(now),',
@@ -801,6 +819,7 @@ TEST_PATHS: dict[str, list[str]] = {
     "evidence": [
         "tests/negative/test_evidence_export.py",
         "tests/negative/test_server_hardening.py",
+        "tests/negative/test_audit_log.py",
         "tests/unit/test_issuance.py",
     ],
 }

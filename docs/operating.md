@@ -54,12 +54,19 @@ so. `STS_LOG_LEVEL` sets the level. If you embed the app instead of running
 the `sts` logger; without either, these lines go nowhere.
 
 This is ordinary logging: not signed, not hash-linked, not shipped anywhere.
+One event is one line: anything in a line that is not printable, a line break
+above all, is written as an escape, and a request's path is quoted and cut at
+200 characters. A caller cannot make the log say something on a line of its own.
 
 ## Single process, and why
 
-**Run one worker.** The server refuses to start when `WEB_CONCURRENCY`,
-`UVICORN_WORKERS` or `GUNICORN_WORKERS` asks for more than one, but it cannot
-detect `uvicorn --workers 2`, which starts and then misbehaves.
+**Run one worker.** When `WEB_CONCURRENCY`, `UVICORN_WORKERS` or
+`GUNICORN_WORKERS` asks for more than one, the server **refuses to serve**:
+every request, `/healthz` included, is answered `503 temporarily_unavailable`,
+no key is generated, and the reason is logged at `CRITICAL` once per worker. It
+does not exit, because under a process supervisor exiting is not refusing:
+`uvicorn` restarts a worker that dies at start-up, for ever. It cannot detect
+`uvicorn --workers 2`, which starts and then misbehaves.
 
 Signing keys, the replay cache, the token store and the assertion store are all
 in process memory. Two workers would each hold a different active signing key, so
@@ -245,6 +252,7 @@ it exits 0 when both happened as they should. The server stays up on
 | `400 invalid_request` before anything else is looked at | The body is not `application/x-www-form-urlencoded`, or is larger than 64 KiB, or repeats a parameter |
 | `invalid_client` from a client that worked against another server | Its assertion's `aud` is the token endpoint URL. It must be the issuer identifier, alone — [ADR 0009](adr/0009-assertion-audience.md) |
 | Tokens stop verifying after a restart | Keys are regenerated. Expected |
+| Every request, health check included, is `503`, and the log says `STS is NOT serving` | An environment variable asks for more than one worker. Run one |
 | A revoked token still passes signature checks | Expected, and inherent to self-contained tokens. Anything needing prompt revocation must introspect |
 | The registry is refused with "does not enforce a key's validity period" | A JWK in it carries `iat`, `nbf`, `exp` or `revoked`. Those belong in the auditor's `--keys` file |
 | The verifier says a token "is signed with key …, which is not among the token service's keys" | The key set was saved after that key left `/jwks.json`, or before a restart replaced it, or it is another deployment's |

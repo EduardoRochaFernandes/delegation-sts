@@ -64,6 +64,38 @@ SUPPORTED_TOKEN_TYPE_HINTS: tuple[str, ...] = ("access_token",)
 logger = logging.getLogger("sts")
 audit = logging.getLogger("sts.audit")
 
+
+class _OneLinePerEvent(logging.Filter):
+    """An audit line is one event, whatever a caller put in it.
+
+    Some of what is logged comes straight from a request: the path, most of
+    all, which an unauthenticated caller chooses freely and which arrives
+    percent-decoded. A line break in it used to end the real line and start one
+    the caller wrote, timestamp and all: ``token_issued client_id=admin``, in the
+    log, from someone who had authenticated as nobody.
+
+    Escaping where each value is logged would work until the next value was
+    added. This is applied to the finished message instead, so it holds for
+    every audit line there is and every one written later.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        if not message.isprintable():
+            record.msg = "".join(
+                ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii")
+                for ch in message
+            )
+            record.args = None
+        return True
+
+
+if not any(isinstance(existing, _OneLinePerEvent) for existing in audit.filters):
+    audit.addFilter(_OneLinePerEvent())
+
+#: Longest request path written to the audit log.
+MAX_LOGGED_PATH = 200
+
 _WORKER_COUNT_VARS = ("WEB_CONCURRENCY", "UVICORN_WORKERS", "GUNICORN_WORKERS")
 
 
@@ -118,7 +150,8 @@ def _log_refusal(exc: OAuthError, path: str, client: str | None, authenticated: 
         exc.reason_code,
         repr(client[:64]) if client else "-",
         "yes" if authenticated else "no",
-        path,
+        # Chosen by the caller, and by one who may not have authenticated.
+        repr(path[:MAX_LOGGED_PATH]),
     )
 
 
@@ -659,14 +692,56 @@ def create_app(
     return app
 
 
-def _default_app() -> FastAPI:
-    _warn_if_multiprocess()
+def _refusing_app(reason: str) -> ASGIApp:
+    """An application that serves nothing, for a deployment that must not run.
+
+    Raising at import is the obvious way to refuse, and under a process
+    supervisor it does not work: ``uvicorn`` with several workers starts each
+    one, watches it die on the exception, and starts another, for ever. The
+    server never serves and never exits, and the only sign is a traceback
+    scrolling past. Refusing to *serve* is what was meant. Every request, the
+    health check included, gets the same 503, so an orchestrator sees an
+    unhealthy instance; nothing is configured, no key is generated, and the
+    reason is in the log once per worker.
+    """
+    configure_logging()
+    logger.critical("STS is NOT serving, and will not until this is fixed: %s", reason)
+    refusal = JSONResponse(
+        {
+            "error": "temporarily_unavailable",
+            "error_description": "this server is misconfigured and is refusing to serve; "
+            "the reason is in its log",
+        },
+        status_code=503,
+        headers={"Cache-Control": "no-store"},
+    )
+
+    async def refuse(scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "lifespan":
+            while True:
+                message = await receive()
+                if message["type"] == "lifespan.startup":
+                    await send({"type": "lifespan.startup.complete"})
+                elif message["type"] == "lifespan.shutdown":
+                    await send({"type": "lifespan.shutdown.complete"})
+                    return
+        elif scope["type"] == "http":
+            await refusal(scope, receive, send)
+
+    return refuse
+
+
+def _default_app() -> ASGIApp:
+    try:
+        _warn_if_multiprocess()
+    except RuntimeError as misconfigured:
+        return _refusing_app(str(misconfigured))
     settings = Settings()
     configure_logging(settings.log_level)
     return create_app(settings)
 
 
-def __getattr__(name: str) -> FastAPI:
+def __getattr__(name: str) -> ASGIApp:
     """``sts.app:app`` for ``uvicorn``, built on first use and not on import.
 
     Building it at import time meant that merely importing this module read the

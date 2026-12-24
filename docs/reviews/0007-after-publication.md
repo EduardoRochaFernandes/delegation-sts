@@ -106,6 +106,33 @@ answers. Five of the new tests did not.
 - The differential tests against Keycloak are unaffected by this change and run
   in CI.
 
+## Addendum: a hands-on evaluation
+
+A third pass, from outside the code: the repository at `17e8430` was cloned,
+installed, run and attacked as a hiring committee would, with some 175 requests
+of the evaluator's own against a live server. It reported no authentication
+bypass, privilege escalation, scope widening, replay or server error, and that
+every significant design weakness it reproduced was already in the threat
+model. It also found two things that were not.
+
+| Found | Cause | Now |
+|---|---|---|
+| **An unauthenticated request could forge a line in the audit log.** `POST /token%0A<a whole fake log line>` with the wrong content type left the refusal on one line and `token_issued client_id=admin …` on the next, timestamp and all. Reproduced with one request | The path of a refused request was logged as it arrived. Client ids were already quoted; the path, which an unauthenticated caller chooses, was not. No test had ever put a control character in a path | The rule is on the audit logger, not at each call: a line that is not printable has every such character escaped, so it holds for values not logged yet. The path is also quoted and cut at 200 characters |
+| **"The server refuses to start" with several workers was not what happened.** With `WEB_CONCURRENCY=2` the process never exited: the application raised at import, `uvicorn`'s supervisor restarted the worker, and that repeated for as long as it was left | The guard was written and tested as a function that raises. Nobody ran it under the supervisor it exists for | It refuses to *serve*: every request, the health check included, gets `503`, nothing is configured, and the reason is logged at `CRITICAL`. One test starts `uvicorn` with two workers as a real process and asks it |
+
+Both are the same kind of mistake as the others in this file: a claim checked
+at the level of a function, where the failure was in how that function met
+something outside it — a log reader, a process supervisor.
+
+The evaluation's reservations about scope are fair and are not fixed by this
+change. They are listed below as item 7.
+
+Checked after these two fixes: `check.ps1` green with 776 tests passing (429
+unit, 333 negative, 14 interoperability; the 21 Keycloak comparisons run in CI);
+the mutation target that covers `sts/app.py` run again, 10 mutations, 9 killed
+and 1 equivalent, which brings the list to 115 with 107 killed and the same 8
+equivalent; and both demos.
+
 ## Still open
 
 1. **No independent review of the mechanism.** Every review in this directory
@@ -124,3 +151,10 @@ answers. Five of the new tests did not.
    published. Nothing in the project does it.
 6. Bearer tokens; no persistence; one process; no lock file or dependency
    audit. Unchanged from review 0006.
+7. **Identity governance is out of scope, and a reader looking for it will not
+   find it.** The registry has no owner or purpose recorded for a client, no
+   lifecycle beyond `active`, no access review, no separation of duties between
+   who registers a client and who approves its scopes, and no federation. Nothing
+   here is mapped to a control framework. The project shows how a delegation can
+   be proven; it does not show how an organisation would govern the identities
+   doing the delegating.
