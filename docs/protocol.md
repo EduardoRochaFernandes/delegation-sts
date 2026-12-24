@@ -149,8 +149,9 @@ Returns the bundle for the chain behind that token:
 ```
 
 `hops` is newest first and ends with the root token, which has no `assertion`,
-`chain_hash`, `parent_jti` or `act`, and whose `subject` is its own `client_id`. There are **no access tokens** in a bundle.
-`client_keys` is a convenience copy and is never used to verify anything.
+`chain_hash`, `parent_jti` or `act`, and whose `subject` is its own `client_id`.
+There are **no access tokens** in a bundle. `client_keys` is a convenience copy
+and is never used to verify anything.
 
 ## 7. Verifying
 
@@ -161,6 +162,8 @@ python -m verifier.verify_chain bundle.json --registry clients.json --issuer htt
 A bundle with only a root record describes a token that was never delegated;
 nothing in it is signed, and the verifier says so instead of passing it.
 
+### 7.1 What the delegators signed
+
 For each hop, oldest first, the verifier requires that: the assertion is a
 `dlg+jwt`; it is signed, under a key **you** supplied, by the party the chain
 says had to authorise the hop; its audience is exactly the issuer you named; its
@@ -170,7 +173,58 @@ the token was issued; the chain is no deeper than every `max_depth` allows; the
 `chain_hash` recomputes; the recorded scope is within the grant and no wider
 than the previous hop; and the `act` chain matches the hops walked.
 
-What that proves, and the considerable list of what it does not, is in
+Two rules are the server's own and are repeated here, because every signature in
+a chain that breaks them can be genuine: no client acts twice in one chain, and
+the subject of an already delegated token does not act on it. A client
+exchanging its own fresh token (a first hop to itself) is allowed by both.
+
+### 7.2 What the service signed
+
+```
+python -m verifier.verify_chain bundle.json --registry clients.json --issuer https://sts.example.com \
+       --token newest-token.jwt --server-keys server-jwks.json
+```
+
+`--token` is a file holding an access token from the chain, exactly as the
+client or the resource server received it; `--server-keys` is the service's JWK
+Set as served by `/jwks.json`. Both come from the auditor's side, never with the
+bundle. The option may be repeated to supply earlier tokens too.
+
+For each token the verifier requires that: its `typ` is `at+jwt`; it is signed
+with a key in that set, the algorithm decided by the key; that key is not also
+one of the clients' keys; its `iss` is the issuer you named; its `jti` is a
+record in the bundle; and its `sub`, `client_id`, `aud`, `scope`, `act`,
+`chain_hash`, `iat` and `exp` are that record's (scope as a set of words, times
+to the whole second). The record's `chain_hash` has by then been recomputed from
+the assertions, so this ties the token to the chain and not merely to a number
+in a file.
+
+If the newest record is matched, the PASS says the service signed for this exact
+chain. `--json` reports it as `bound_to_a_token_the_service_signed`, with the
+matched records in `server_signed`. Given only earlier tokens the chain still
+verifies and the output says the newest record was not matched;
+`--require-bound` makes that a failure.
+
+### 7.3 Keys with a validity period
+
+In any key file the verifier reads — `--keys`, `--server-keys`, or a
+registry-shaped file given to `--registry` — a JWK may carry `nbf` and `exp`, in
+seconds since the epoch. A signature then counts only if the token it concerns
+was issued inside that period, within the clock tolerance. Of two keys with the
+same `kid` for one client, the one valid at that moment is used; if that does
+not single one out, there is no key. The **server** does not accept these
+members in the registry it runs from; see
+[ADR 0011](adr/0011-key-validity-periods.md).
+
+### 7.4 What the registry adds
+
+With `--registry` the verifier also applies three things the registry says: a
+client marked inactive is not a trusted signer, no record may hold a scope
+outside its client's `allowed_scopes`, and no client may stand deeper in a chain
+than its `max_delegation_depth`. It does not re-apply `serves_audiences` or
+`may_target_audiences`: those are about audiences, which no delegator signs.
+
+What all of this proves, and the list of what it does not, is in
 [threat-model.md](threat-model.md) and is printed with every PASS.
 
 ## Discovery

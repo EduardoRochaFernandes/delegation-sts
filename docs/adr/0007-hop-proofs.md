@@ -101,11 +101,13 @@ These matter more than the mechanism.
   and offline chain verification; how this differs is argued in
   [prior-art.md](../prior-art.md), where two rows still rest on secondary
   knowledge and say so.
-- **A PASS is about authorisation, not about events.** The verifier cannot show
-  that the server issued the tokens a bundle describes, and a bundle can be
-  written by hand around one genuine assertion. Binding each assertion to the
-  token it authorised and having the server sign its records would narrow this,
-  and neither is implemented.
+- **From the bundle alone, a PASS is about authorisation, not about events.**
+  The verifier cannot show from a bundle that the server issued the tokens it
+  describes, and a bundle can be written by hand around one genuine assertion.
+  [ADR 0010](0010-token-bound-evidence.md) closes this for an auditor who also
+  has the newest access token and the service's keys: the token is signed by the
+  service and carries the chain hash. Binding each assertion to the particular
+  token it authorised is still not implemented.
 - **The delegator does not name a target.** `dlg` bounds scope and depth; where
   the delegatee takes the authority is limited only by the registry's
   `may_target_audiences`, which is off by default.

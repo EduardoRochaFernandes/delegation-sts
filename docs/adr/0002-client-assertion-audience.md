@@ -38,4 +38,7 @@ If a future profile (for example an OAuth 2.1 or workload-identity profile) pins
 
 - `_accepted_audiences()` in `sts/clientauth.py` is the single place this is decided.
 - `test_issuer_is_an_accepted_audience` and `test_wrong_audience_is_refused` lock both halves in.
+  (Names as they were when this was decided. [ADR 0009](0009-assertion-audience.md)
+  replaced `_accepted_audiences()` with `names_only_this_issuer()`, and the first
+  test is now `test_the_issuer_alone_is_the_accepted_audience`.)
 - The audience set is derived from `Settings.issuer`, so it moves with the deployment and cannot drift from the metadata document.

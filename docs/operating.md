@@ -110,7 +110,7 @@ private key material. See [clients.example.json](../clients.example.json).
 
 | Field | Meaning |
 |---|---|
-| `jwks` | The client's public keys, as JWKs, each with a `kid`. EC P-256 or RSA of at least 2048 bits, `use` absent or `sig`; anything else is refused. A key may belong to one client only. Required |
+| `jwks` | The client's public keys, as JWKs, each with a `kid`. EC P-256 or RSA of at least 2048 bits, `use` absent or `sig`; anything else is refused. A key may belong to one client only, and may not carry `iat`, `nbf`, `exp` or `revoked`: the server does not enforce a validity period. Required |
 | `name`, `kind` | A label, and one of `agent`, `service`, `human-proxy`. Informational |
 | `allowed_scopes` | Ceiling on what this client may ever hold |
 | `max_delegation_depth` | The deepest position in a chain at which this client may **receive** authority: 1 lets it take a first hop, 0 means it can never be delegated to. It does not limit what the client may delegate onward — the client that starts a chain needs only 0 |
@@ -135,14 +135,37 @@ Records live in process memory. They are kept after a token expires, until
 space is needed, but a restart loses them, so **export a bundle while the
 server that issued the chain is still running**.
 
+Two more things are worth keeping, because the verifier can check a bundle
+against what the service itself signed and neither can be recovered afterwards:
+
+- **The newest access token of the chain.** The server does not keep tokens.
+  The client that received it has it, and so does the resource server it was
+  presented to. It is a credential until it expires (300 seconds by default), so
+  store it accordingly, or store it only once it has. Save it as plain text, one
+  token in the file. UTF-8 with or without a byte-order mark is read; Windows
+  PowerShell's `>` writes UTF-16, which is not — use `Set-Content`.
+- **The service's published keys.** `GET /jwks.json`, saved whenever it changes.
+  A signing key lives as long as the process and leaves the document after a
+  rotation; a token cannot be checked later against a key nobody kept. Fetch it
+  yourself, over a connection you trust: a key set that arrives with the bundle
+  proves nothing.
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8000/jwks.json | ConvertTo-Json -Depth 5 | Set-Content server-jwks.json
+```
+
 ```powershell
 .\.venv\Scripts\python.exe -m verifier.verify_chain bundle.json --registry clients.json --issuer http://127.0.0.1:8000
+.\.venv\Scripts\python.exe -m verifier.verify_chain bundle.json --registry clients.json --issuer http://127.0.0.1:8000 --token newest-token.jwt --server-keys server-jwks.json
 ```
 
 | Option | |
 |---|---|
-| `--registry FILE` | The trust anchor: the deployment's client registry, taken from wherever it is kept under change control, **not** from the server being audited. A client it marks inactive is not trusted as a signer, and no record may give a client a scope it does not allow |
-| `--keys FILE` | The alternative anchor: `{client_id: {"keys": [jwk, …]}}`, for keys obtained from each client directly |
+| `--registry FILE` | The trust anchor: the deployment's client registry, taken from wherever it is kept under change control, **not** from the server being audited. A client it marks inactive is not trusted as a signer, no record may give a client a scope it does not allow, and no client may stand deeper in a chain than its `max_delegation_depth` (0 when absent, as for the server) |
+| `--keys FILE` | The alternative anchor: `{client_id: {"keys": [jwk, …]}}`, for keys obtained from each client directly. A key may carry `nbf` and `exp`; see "When a client rotates its key" below |
+| `--token FILE` | An access token from the chain, as its holder received it. Give the newest to learn whether the service issued a token for this chain; repeat the option for earlier ones. Needs `--server-keys` |
+| `--server-keys FILE` | The service's JWK Set, as **you** saved it from `/jwks.json`. Needs `--token`. A set that contains one of the clients' keys is refused |
+| `--require-bound` | Fail unless the newest record is matched by a token the service signed. Without it, a run given only earlier tokens still exits 0, and says so in words |
 | `--issuer URL` | **Required.** The deployment being audited. A bundle names its own issuer, so one from somewhere else is consistent with itself |
 | `--as-of TIME` | A moment at which you independently know the newest token was in use. Nothing in the chain may be dated later, and the moment must fall within that token's recorded life |
 | `--skew SECONDS` | Clock tolerance, 60 by default. Use the server's `clock_skew_seconds` |
@@ -157,11 +180,45 @@ circular: see [review 0005](reviews/0005-phase-4.md).
 Exit status: `0` verified, `1` did not verify, `2` the input could not be read.
 A check that raises is reported as a failure, never as a pass.
 
-**A PASS says the delegators authorised a chain of this shape. It does not say
-the server issued these tokens.** Token identifiers, audiences, timestamps,
-revocation, the first token's scope and each later token's exact scope are the
-server's records, and the verifier lists them with every PASS. A revoked record
-is flagged in the output but does not turn a PASS into a FAIL.
+**From the bundle alone, a PASS says the delegators authorised a chain of this
+shape. It does not say the server issued these tokens.** Token identifiers,
+audiences, timestamps, revocation, the first token's scope and each later
+token's exact scope are the server's records, and the verifier lists them with
+every PASS.
+
+**With `--token` and `--server-keys`, a PASS also says the service issued a
+token for this exact chain**, and the record that token matches is fixed in
+every claim the service signs. Revocation is still nobody's signature: a revoked
+record is flagged in the output but does not turn a PASS into a FAIL.
+
+### When a client rotates its key
+
+On the server, rotation is two registry changes: add the new key to the client's
+`jwks`, and later remove the old one. A key in the registry authenticates until
+it is removed; the registry does not accept dates on keys.
+
+For auditing, the question is which key counted when. There are two ways to
+answer it:
+
+- With `--registry`, verify against the revision of the registry that was in
+  force when the chain was made. The file is under change control, so that
+  revision exists.
+- With `--keys`, keep both keys in the client's entry and date them, so that the
+  old key verifies old chains and nothing newer:
+
+```json
+{"frontend": {"keys": [
+  {"kty": "EC", "crv": "P-256", "kid": "old", "x": "…", "y": "…", "exp": 1798761600},
+  {"kty": "EC", "crv": "P-256", "kid": "new", "x": "…", "y": "…", "nbf": 1798761600}
+]}}
+```
+
+`nbf` and `exp` are seconds since the epoch, compared with the time the hop's
+token was issued, within `--skew`. A date that is not a usable number fails the
+hop, as does a period that ends before it begins. If the client kept the same
+`kid` for both keys, the entry valid at that moment is the one used.
+The time compared is the record's, which is the server's word unless that
+record's token is supplied too ([ADR 0011](adr/0011-key-validity-periods.md)).
 
 ## With Docker
 
@@ -189,6 +246,9 @@ it exits 0 when both happened as they should. The server stays up on
 | `invalid_client` from a client that worked against another server | Its assertion's `aud` is the token endpoint URL. It must be the issuer identifier, alone — [ADR 0009](adr/0009-assertion-audience.md) |
 | Tokens stop verifying after a restart | Keys are regenerated. Expected |
 | A revoked token still passes signature checks | Expected, and inherent to self-contained tokens. Anything needing prompt revocation must introspect |
+| The registry is refused with "does not enforce a key's validity period" | A JWK in it carries `iat`, `nbf`, `exp` or `revoked`. Those belong in the auditor's `--keys` file |
+| The verifier says a token "is signed with key …, which is not among the token service's keys" | The key set was saved after that key left `/jwks.json`, or before a restart replaced it, or it is another deployment's |
+| The verifier says a record "does not match the token the service signed" | The bundle was altered after export, or the token belongs to a different record than the one it was filed with. The message names the claims that differ |
 
 ## Development
 

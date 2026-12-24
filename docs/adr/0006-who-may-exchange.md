@@ -53,6 +53,11 @@ the flow that matters.
   This asymmetry is real and is recorded in the threat model.
 - The cycle rule is per-chain, not global: a client can still appear in two
   different chains derived from the same subject token.
+- Until review 0007 the offline verifier did not apply the cycle rule at all.
+  Every signature in a cyclic chain can be genuine, so it verified a chain this
+  server would never issue. It now applies both halves of the rule, and one test
+  tries every chain of up to three hops among three clients on the server and on
+  the verifier and requires them to agree.
 
 ## Consequences
 

@@ -43,8 +43,8 @@ On Linux or macOS the interpreter is `.venv/bin/python`. With Docker and nothing
 else: `docker compose up --build`.
 
 `demo.live` starts the server as its own process, runs a chain of three parties
-(two delegations) against it over HTTP, asks the server for the evidence, stops the server, and verifies
-the evidence in a third process. Abridged output:
+(two delegations) against it over HTTP, asks the server for the evidence, stops
+the server, and verifies the evidence in a third process. Abridged output:
 
 ```text
 3. agent obtains a token              -> HTTP 200
@@ -54,7 +54,8 @@ the evidence in a third process. Abridged output:
 7. evidence exported by the server     -> HTTP 200, 3 records
 8. Server stopped. Everything from here on is offline.
 
-9. Verifier (separate process, PyJWT, registry file as trust anchor):
+9. Verifier (separate process, PyJWT; trust anchors: the registry file for
+   the clients, the service's published keys for the token):
 
        [0] ok   agent obtained a token for agent
                 scope: inventory.read inventory.write
@@ -62,20 +63,32 @@ the evidence in a third process. Abridged output:
                 scope: inventory.read
        [2] ok   frontend -> backend
                 scope: inventory.read
+                token: signed by the token service, and it matches this record
 
      PASS - every hop is signed, with a key you supplied, by the party that
             had to authorise it; every link recomputes; scope never widens.
 
-            Taken on the server's word, because no delegator signs them:
-            that these tokens were issued at all, and their identifiers;
-            each token's audience and times, and whether it was revoked;
-            the first token's scope, and each later token's exact scope
-            within what was delegated.
+            The token service signed the newest token, with a key you
+            supplied, and that token names this exact chain: its chain hash
+            covers every assertion above, in order. So the service signed
+            for this chain, and a bundle put together by hand would have
+            no such token.
+
+            Still on the server's word: whether anything was revoked, and,
+            for each record not marked as matched by a signed token, its
+            identifier, audience, times and exact scope.
 
 10. The same bundle with one assertion's scope widened by hand:
 
        [1] FAIL ? -> ?
                 error: bad signature
+
+11. The newest record's audience rewritten, every signature left alone.
+    Without the token: PASS - no delegator signed the audience.
+    With the token the service signed:
+
+     FAIL
+       - record … does not match the token the service signed: aud differ
 ```
 
 ## How it works
@@ -97,9 +110,10 @@ sequenceDiagram
     Note over F,S: the next hop repeats this, with F signing
     F->>S: POST /evidence for T2
     S-->>F: bundle: records + the signed assertions
-    F->>V: bundle
+    F->>V: bundle, and T2 itself
     Note over V: keys come from the auditor,<br/>never from the bundle
     V->>V: every signature, every link, every scope
+    V->>V: T2 is signed by the STS and names this chain
 ```
 
 Three things make a chain checkable:
@@ -120,6 +134,11 @@ The verifier is deliberately a separate program: it uses a different JOSE
 library from the server (PyJWT, not joserfc), reimplements the hash, and imports
 nothing from the server. A bug would have to exist twice to cancel out.
 
+A fourth thing ties the chain to the service that issued it. The `chain_hash`
+is inside the access token, which the service signs. Given the newest token and
+the service's public keys, the verifier checks the bundle against what the
+service signed, and not only against what the delegators signed.
+
 ```mermaid
 flowchart LR
     subgraph server["sts/ — the authorization server"]
@@ -134,34 +153,51 @@ flowchart LR
     reg[("clients.json<br/>public keys only")] --> auth
     ev -- "bundle (no tokens inside)" --> ver["verifier/<br/>verify_chain.py"]
     reg -. "trust anchor,<br/>obtained out of band" .-> ver
+    tok -. "newest token, from its holder;<br/>JWKS, fetched by the auditor" .-> ver
 ```
 
 ## What a PASS proves, and what it does not
 
-A PASS means: for every hop, the party that had to authorise it signed for it
-with a key you supplied; the hops are in the order the chain claims; and no hop
-holds more scope than it was given. In short, **the delegators authorised a
-chain of this shape.**
+There are two verdicts, and the verifier prints which one it reached.
 
-It does **not** mean the server issued these tokens. A delegator signs who it
-delegates to, over which subject, up to which scope, after which earlier hops.
-Everything else in a bundle is the server's own record: that the tokens existed
-at all and their identifiers, each token's audience and timestamps, whether it
-was revoked, the first token's scope, and each later token's exact scope inside
-what was delegated. Someone able to write a bundle can change those, or type one
-by hand around a single genuine assertion from the client that started the
-chain, and it still verifies. (A bundle with no delegation in it has nothing
-signed and is not passed.) The verifier
-prints this with every PASS, and a test pins the boundary so the documents
-cannot drift from the code.
+**From the bundle alone.** For every hop, the party that had to authorise it
+signed for it with a key you supplied; the hops are in the order the chain
+claims; and no hop holds more scope than it was given. In short, **the
+delegators authorised a chain of this shape.** That does *not* mean the server
+issued these tokens. A delegator signs who it delegates to, over which subject,
+up to which scope, after which earlier hops. Everything else in a bundle is the
+server's own record, and someone able to write a bundle can change it, or type a
+bundle by hand around a single genuine assertion from the client that started
+the chain, and it still verifies. (A bundle with no delegation in it has nothing
+signed and is not passed.)
 
-So the question a PASS answers is "did the parties named here agree to this?",
-not "did this happen?". The first is the one RFC 8693 leaves unanswerable.
+**With the newest access token and the service's keys.** The token is signed by
+the service and carries the chain hash, so the verifier can also say: **the
+service signed a token for exactly this chain**, to this client, for this
+audience, with this scope, dated as recorded. A record that was rewritten no
+longer agrees with the token; a bundle typed by hand has no token to show. The
+keys come from the service's `/jwks.json` as the auditor fetched it, never from
+whoever supplies the bundle, and a key set that turns out to contain a client's
+key is refused ([ADR 0010](docs/adr/0010-token-bound-evidence.md)).
+
+What stays the server's word even then: whether a token was revoked, and the
+identifier, audience, times and exact scope of any earlier record whose token
+was not supplied. And nothing here is about *use*: the service issued the token;
+what it was used for is the resource server's knowledge.
+
+The verifier prints the applicable list with every PASS, and tests pin both
+boundaries so the documents cannot drift from the code.
+
+So the question a PASS answers is "did the parties named here agree to this, and
+did the service issue a token for it?", not "what was done with it?". The first
+half is the one RFC 8693 leaves unanswerable.
 
 Three more limits to know before describing this to anyone:
 
 - Tampering is **detectable, not impossible**. Someone with the delegators' keys
-  can forge; someone without them cannot.
+  can forge a hop; someone with the service's key can sign a token for any chain
+  the delegators' signatures allow, dated as they please; someone with neither
+  can do neither.
 - The tokens are plain **bearer tokens**. Nothing binds one to its holder (no
   DPoP, no mTLS). That is the largest gap against the requirements this project
   maps itself to.
@@ -201,6 +237,7 @@ and SPIFFE are covered in [docs/prior-art.md](docs/prior-art.md).
 | [RFC 8707](https://www.rfc-editor.org/rfc/rfc8707) Resource indicators | One `resource` per token |
 | [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693) Token Exchange | Delegation only; impersonation is not implemented |
 | Signed hop assertions, hash-linked chain, evidence export, offline verifier | This project's own |
+| JWK `nbf` / `exp` ([OpenID Federation 1.0 §8.7.2](https://openid.net/specs/openid-federation-1_0.html#name-federation-historical-keys-res)) | Read by the verifier only, on client keys and on the service's, for a history of keys. The server's registry refuses them |
 
 ## What it does not do
 
@@ -237,9 +274,10 @@ The mutation list is hand-written and covers what it lists, not every line:
 client authentication and token issuance are tested but not mutated by the tool.
 
 Each phase was reviewed adversarially before the next began, and after Phase 5
-the repository was read cold by someone following only this page. What each pass
-found, including the defects that were embarrassing, is in
-[docs/reviews/](docs/reviews/).
+the repository was read cold by someone following only this page. After
+publication a written assessment listed eight weaknesses; three were fixed and
+the rest are recorded as open. What each pass found, including the defects that
+were embarrassing, is in [docs/reviews/](docs/reviews/).
 
 ## Using the pieces by hand
 
@@ -263,6 +301,10 @@ $env:STS_RESOURCE_AUDIENCES = '["https://api.local/inventory","https://api.local
 
 # 4. Verify the evidence yourself. --issuer is the deployment you are auditing.
 .\.venv\Scripts\python.exe -m verifier.verify_chain demo-data\bundle.json --registry demo-data\clients.json --issuer http://127.0.0.1:8000
+
+# 5. The same, checked against the token the service signed. Step 3 kept the
+#    newest token and a copy of the service's published keys next to the bundle.
+.\.venv\Scripts\python.exe -m verifier.verify_chain demo-data\bundle.json --registry demo-data\clients.json --issuer http://127.0.0.1:8000 --token demo-data\newest-token.jwt --server-keys demo-data\server-jwks.json
 ```
 
 While the server runs, `http://127.0.0.1:8000/.well-known/oauth-authorization-server`,

@@ -65,5 +65,8 @@ by the server having thrown it away:
   single client other than the last can produce the full picture.
 - **Not everything in a bundle is proven.** Audiences, timestamps, revocation and
   the first token's scope are the server's records. See the threat model.
+  Supplying the token the service signed for a record fixes that record's
+  audience, times and scope ([ADR 0010](0010-token-bound-evidence.md)); the
+  token is deliberately not part of the bundle.
 - `evidence_endpoint` in the metadata document is this project's own member, not
   an RFC 8414 one.

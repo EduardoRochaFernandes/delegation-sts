@@ -95,7 +95,9 @@ rule, build the fixture so that *only* that rule can make it pass.
 ### What the harness can and cannot tell you
 
 `tools/mutate.py` reports four outcomes per protection. At the end of Phase 5:
-78 mutations, 70 killed, 8 equivalent, none surviving.
+78 mutations, 70 killed, 8 equivalent, none surviving. After the fixes in
+[review 0007](reviews/0007-after-publication.md): 112, 104 killed, the same 8
+equivalent, none surviving.
 
 - **killed** — a test fails when the check is removed, and the harness names it.
   The protection is tested.

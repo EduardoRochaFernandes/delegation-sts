@@ -22,6 +22,7 @@ delegation chain and their tests ([ADR 0001](adr/0001-no-authorization-endpoint.
 | **3 — Token exchange** | RFC 8693 delegation with the nested `act` chain, depth limits, who may exchange | A chain through three parties issues correctly; depth is enforced; behaviour is compared in writing against Keycloak | Chain and limits done in Phase 3 ([Review 0004](reviews/0004-phase-3.md)). **The Keycloak comparison slipped to Phase 5** |
 | **4 — Provable chain** | Signed hop assertions, scope attenuation, hash-linked chain, offline verifier | The verifier returns PASS for a genuine chain and FAIL, naming the link, for a tampered one | Done, after the review found the first verifier could be made to PASS a forgery. [Review 0005](reviews/0005-phase-4.md) |
 | **5 — Hardening** | Evidence export, differential and property-based tests, documentation, a runnable demo | CI is green; the negative suite covers the planned attack list; the demo runs from `docker compose up` on a clean machine | Done, with the caveats below. [Review 0006](reviews/0006-phase-5.md) |
+| **After publication** | Not planned: three weaknesses named by a written assessment of the published repository | Each is fixed with a test that only that fix can pass, or recorded as open | The verifier checks a bundle against a token the service signed, refuses the cycles the server refuses, and reads a key's validity period. [Review 0007](reviews/0007-after-publication.md) |
 
 ## Phase 5 against its own criterion
 
@@ -56,10 +57,13 @@ delegation chain and their tests ([ADR 0001](adr/0001-no-authorization-endpoint.
 
 1. **Sender-constrained tokens** (DPoP, RFC 9449). Tokens are bearer tokens; this
    is the largest gap against [requirements.md](requirements.md).
-2. **Evidence that the tokens were issued.** A PASS shows the delegators agreed
-   to a chain; it does not show the chain happened. Binding each assertion to the
-   token it authorised (and to a target audience), and having the server sign
-   its records, would let a bundle say both.
+2. **Binding each assertion to the token it authorises, and to a target
+   audience.** Since [ADR 0010](adr/0010-token-bound-evidence.md) a bundle can be
+   checked against the token the service signed, which shows the service issued
+   a token for the chain. What a delegator still cannot say is *which* of its
+   tokens a first-hop assertion is for, or where the delegatee may take it. A
+   signed export would also cover the earlier records without needing their
+   tokens.
 3. **Durable stores and a real key store.** Everything is in process memory.
 4. **An audit-only credential** for exporting evidence.
 5. **Publishing chain heads outside the server**, which would turn "tampering is
