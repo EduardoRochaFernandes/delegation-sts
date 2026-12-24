@@ -267,6 +267,129 @@ def test_what_a_bundle_takes_on_the_servers_word(hop, field, value) -> None:
     assert _verify(tampered).ok is True
 
 
+def _verify_with_tokens(bundle):
+    result = verify_bundle(
+        bundle,
+        trusted_keys=KEYS,
+        expected_issuer=ISSUER,
+        tokens=list(CHAIN["tokens"]),
+        server_keys=CHAIN["server_keys"],
+    )
+    crashed = [f for f in result.failures if f.startswith(INTERNAL_ERROR)]
+    assert not crashed, crashed
+    return result
+
+
+@pytest.mark.parametrize(
+    ("hop", "field", "value", "still_verifies"),
+    [
+        (0, "audience", "https://somewhere.else.example/", False),
+        (0, "scope", [], False),
+        (-1, "scope", ["read"], False),
+        (0, "revoked_at", "2020-01-01T00:00:00+00:00", True),
+    ],
+    ids=["an audience", "a narrower newest scope", "the first token's scope", "a revocation"],
+)
+def test_what_the_servers_word_shrinks_to_once_its_tokens_are_supplied(
+    hop, field, value, still_verifies
+) -> None:
+    """The same boundary as above, moved. A token the service signed fixes its
+    record's audience, scope and times; revocation is signed by nobody, and
+    stays the server's word."""
+    tampered = copy.deepcopy(BUNDLE)
+    tampered["hops"][hop][field] = value
+    assert _verify(tampered).ok is True
+
+    assert _verify_with_tokens(tampered).ok is still_verifies
+
+
+def test_the_genuine_chain_verifies_with_its_tokens_too() -> None:
+    result = _verify_with_tokens(BUNDLE)
+
+    assert result.ok, result.failures
+    assert result.bound is True
+
+
+@RULE
+@given(
+    hop=st.sampled_from([0, 1, 2]),
+    field=st.sampled_from(["audience", "jti"]),
+    value=json_values,
+)
+def test_no_replacement_of_a_field_the_service_signed_verifies(hop, field, value) -> None:
+    """With the tokens supplied, a record's audience and identifier are no longer
+    the server's word: the service signed them, and no other value stands in."""
+    assume(value != BUNDLE["hops"][hop][field])
+    tampered = copy.deepcopy(BUNDLE)
+    tampered["hops"][hop][field] = value
+    if field == "jti" and hop == 0:
+        tampered["subject_jti"] = value  # keep the bundle consistent with itself
+
+    assert _verify_with_tokens(tampered).ok is False
+
+
+@RULE
+@given(token=malformed_jwts)
+def test_no_fabricated_token_ties_a_bundle_to_the_service_or_crashes(token) -> None:
+    """Whatever is offered as an access token, without the service's key."""
+    result = verify_bundle(
+        BUNDLE,
+        trusted_keys=KEYS,
+        expected_issuer=ISSUER,
+        tokens=[token],
+        server_keys=CHAIN["server_keys"],
+    )
+
+    assert not [f for f in result.failures if f.startswith(INTERNAL_ERROR)], result.failures
+    assert result.ok is False
+    assert result.bound is False
+
+
+@RULE
+@given(server_keys=json_values)
+def test_no_arbitrary_key_set_verifies_a_genuine_token_or_crashes(server_keys) -> None:
+    """The service's keys are a file somebody saved; it can hold anything."""
+    result = verify_bundle(
+        BUNDLE,
+        trusted_keys=KEYS,
+        expected_issuer=ISSUER,
+        tokens=[CHAIN["tokens"][2]],
+        server_keys=server_keys,
+    )
+
+    assert not [f for f in result.failures if f.startswith(INTERNAL_ERROR)], result.failures
+    assert result.ok is False
+    assert result.bound is False
+
+
+@RULE
+@given(member=st.sampled_from(["nbf", "exp"]), value=json_values)
+def test_no_date_on_a_trusted_key_crashes_the_verifier(member, value) -> None:
+    """A date is either a usable time, and applied, or a failure. Never a crash,
+    and never ignored: a pass here means the value was a time that allows it."""
+    keys = copy.deepcopy(KEYS)
+    for entry in keys.values():
+        for jwk in entry["keys"]:
+            jwk[member] = value
+
+    result = verify_bundle(BUNDLE, trusted_keys=keys, expected_issuer=ISSUER)
+
+    assert not [f for f in result.failures if f.startswith(INTERNAL_ERROR)], result.failures
+    if result.ok:
+        assert isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+@RULE
+@given(hop=st.sampled_from([0, 1, 2]), scope=st.sets(st.text(min_size=1, max_size=12), max_size=4))
+def test_no_other_scope_verifies_for_a_record_the_service_signed(hop, scope) -> None:
+    """Inside what was delegated, a record's exact scope used to be free."""
+    assume({word for item in scope for word in item.split()} != set(BUNDLE["hops"][hop]["scope"]))
+    tampered = copy.deepcopy(BUNDLE)
+    tampered["hops"][hop]["scope"] = sorted(scope)
+
+    assert _verify_with_tokens(tampered).ok is False
+
+
 @pytest.mark.parametrize("scope", [5, "read", {"read": True}, ["read", 7], [["read"]], True])
 @pytest.mark.parametrize("hop", [0, 1, -1], ids=["newest", "middle", "root"])
 def test_a_scope_that_is_not_a_list_of_strings_is_refused(hop, scope) -> None:

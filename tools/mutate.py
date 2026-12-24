@@ -314,6 +314,220 @@ MUTATIONS: dict[str, list[Mutation]] = {
         ),
         Mutation("root-no-parent", VERIFIER, '    if root.get("parent_jti"):', "    if False:"),
         Mutation(
+            "cycle-client-acts-twice",
+            VERIFIER,
+            '            if hop.get("client_id") in actors:',
+            "            if False:",
+        ),
+        Mutation(
+            "cycle-subject-acts-on-its-own-token",
+            VERIFIER,
+            '            if depth > 1 and hop.get("client_id") == subject:',
+            "            if False:",
+        ),
+        Mutation(
+            "narrowing-a-fresh-token-is-not-a-cycle",
+            VERIFIER,
+            '            if depth > 1 and hop.get("client_id") == subject:',
+            '            if hop.get("client_id") == subject:',
+        ),
+        Mutation(
+            "one-key-per-identifier",
+            VERIFIER,
+            "    if len(matches) != 1:",
+            "    if not matches:",
+        ),
+        Mutation(
+            "key-validity-is-readable",
+            VERIFIER,
+            "        if name in jwk and not _is_time(jwk[name]):",
+            "        if False:",
+        ),
+        Mutation(
+            "a-null-date-is-not-no-date",
+            VERIFIER,
+            "        if name in jwk and not _is_time(jwk[name]):",
+            "        if jwk.get(name) is not None and not _is_time(jwk[name]):",
+        ),
+        Mutation(
+            "validity-period-is-not-inside-out",
+            VERIFIER,
+            "    if not_before is not None and not_after is not None and not_after < not_before:",
+            "    if False:",
+        ),
+        Mutation(
+            "key-is-judged-at-the-record-time",
+            VERIFIER,
+            "            expired = _outside_key_validity(key_jwk, issued.timestamp(), skew)",
+            "            expired = _outside_key_validity(key_jwk, iat, skew)",
+        ),
+        Mutation(
+            "key-must-be-a-signature-key",
+            VERIFIER,
+            '    if jwk.get("use", "sig") != "sig":',
+            "    if False:",
+        ),
+        Mutation(
+            "key-operations-must-include-verify",
+            VERIFIER,
+            '    return operations is None or (isinstance(operations, list) and "verify" in'
+            " operations)",
+            "    return True",
+        ),
+        Mutation(
+            "key-needs-an-identifier",
+            VERIFIER,
+            "    if not isinstance(keys, list) or not isinstance(kid, str) or not kid:",
+            "    if not isinstance(keys, list):",
+        ),
+        Mutation(
+            "same-identifier-resolved-by-date",
+            VERIFIER,
+            "    if len(matches) > 1 and moment is not None:",
+            "    if False:",
+        ),
+        Mutation(
+            "whole-seconds-round-down",
+            VERIFIER,
+            "    return (moment - datetime(1970, 1, 1, tzinfo=UTC)) // timedelta(seconds=1)",
+            "    return round((moment - datetime(1970, 1, 1, tzinfo=UTC)) / timedelta(seconds=1))",
+        ),
+        Mutation(
+            "registry-depth-limit",
+            VERIFIER,
+            "            if allowed_depth is not None and depth > min(allowed_depth,"
+            " MAX_CHAIN_DEPTH):",
+            "            if False:",
+        ),
+        Mutation(
+            "a-failed-chain-is-not-bound",
+            VERIFIER,
+            "    if not result.ok:\n        # Whatever a token matched",
+            "    if False:\n        # Whatever a token matched",
+        ),
+        Mutation(
+            "require-bound-needs-tokens",
+            VERIFIER,
+            "    if require_bound and not checking_tokens:",
+            "    if False:",
+        ),
+        Mutation(
+            "require-bound-is-enforced",
+            VERIFIER,
+            "        if require_bound and not result.bound:",
+            "        if False:",
+        ),
+        Mutation(
+            "client-key-is-not-a-service-key",
+            VERIFIER,
+            "        if owner is not None:",
+            "        if False:",
+        ),
+        Mutation(
+            "token-algorithm-comes-from-the-key",
+            VERIFIER,
+            "                # Decided by the key, never by the token's own header.\n"
+            "                algorithms=[_algorithm_for(key)],",
+            '                algorithms=[header.get("alg")],',
+        ),
+        Mutation(
+            "console-cannot-cost-the-verdict",
+            VERIFIER,
+            '            stream.reconfigure(errors="backslashreplace")',
+            "            pass",
+        ),
+        Mutation(
+            "older-token-is-described-as-such",
+            VERIFIER,
+            "        elif result.server_signed:",
+            "        elif False:",
+        ),
+        Mutation(
+            "key-not-valid-after",
+            VERIFIER,
+            "    if not_after is not None and moment > not_after + skew:",
+            "    if False:",
+        ),
+        Mutation(
+            "key-not-valid-before",
+            VERIFIER,
+            "    if not_before is not None and moment < not_before - skew:",
+            "    if False:",
+        ),
+        Mutation(
+            "key-validity-applied-to-a-hop",
+            VERIFIER,
+            "            if expired:\n                raise _HopFail(",
+            "            if False:\n                raise _HopFail(",
+        ),
+        Mutation(
+            "key-validity-applied-to-a-token",
+            VERIFIER,
+            "        if expired:\n            result.fail(",
+            "        if False:\n            result.fail(",
+        ),
+        Mutation(
+            "token-check-needs-a-token",
+            VERIFIER,
+            "        if not isinstance(tokens, list) or not tokens:",
+            "        if False:",
+        ),
+        Mutation(
+            "token-check-needs-the-service-keys",
+            VERIFIER,
+            '        if not isinstance(server_keys, dict) or not server_keys.get("keys"):',
+            "        if False:",
+        ),
+        Mutation(
+            "token-is-an-access-token",
+            VERIFIER,
+            "        if not isinstance(typ, str) or typ.lower() != ACCESS_TOKEN_TYP:",
+            "        if False:",
+        ),
+        Mutation(
+            "token-signature",
+            VERIFIER,
+            "                # Decided by the key, never by the token's own header.\n"
+            "                algorithms=[_algorithm_for(key)],\n"
+            "                # The token is long dead by the time anyone audits it; what matters\n"
+            "                # is that it was signed, and what was signed into it.\n"
+            "                options={\n",
+            "                algorithms=[_algorithm_for(key)],\n"
+            "                options={\n"
+            '                    "verify_signature": False,\n',
+        ),
+        Mutation(
+            "token-issuer",
+            VERIFIER,
+            '        if claims.get("iss") != issuer:',
+            "        if False:",
+        ),
+        Mutation(
+            "token-belongs-to-this-bundle",
+            VERIFIER,
+            "        record = by_jti.get(jti) if isinstance(jti, str) else None",
+            "        record = by_jti.get(jti) if isinstance(jti, str) else None\n"
+            "        record = record or hops[-1]",
+        ),
+        Mutation(
+            "token-agrees-with-its-record",
+            VERIFIER,
+            "        if differing:",
+            "        if False:",
+        ),
+        Mutation(
+            "token-scope-is-a-string",
+            VERIFIER,
+            'if isinstance(scope, str) else ("not a string", scope),',
+            "if isinstance(scope, str) else scope,",
+        ),
+        Mutation(
+            "bound-means-the-newest-record",
+            VERIFIER,
+            '    result.bound = hops[-1]["jti"] in result.server_signed',
+            "    result.bound = bool(result.server_signed)",
+        ),
+        Mutation(
             "hash-separator",
             VERIFIER,
             'material = f"{previous}{_HASH_SEPARATOR}{_assertion_digest(assertion_jwt)}"',
@@ -568,6 +782,7 @@ TEST_PATHS: dict[str, list[str]] = {
         "tests/unit/test_verifier.py",
         "tests/unit/test_verifier_checks.py",
         "tests/unit/test_verifier_audit.py",
+        "tests/unit/test_verifier_binding.py",
         "tests/negative/test_properties.py",
     ],
     "delegation": [

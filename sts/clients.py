@@ -20,6 +20,9 @@ from joserfc.jwk import KeySet
 from .config import SUPPORTED_SIGNING_ALGS
 from .keystore import PRIVATE_JWK_MEMBERS
 
+#: JWK members that date a key (OpenID Federation 1.0 s8.7.2). See ``_build_key_set``.
+KEY_VALIDITY_MEMBERS: frozenset[str] = frozenset({"iat", "nbf", "exp", "revoked"})
+
 
 class ClientKind(StrEnum):
     """What sort of non-human identity this is.
@@ -111,6 +114,18 @@ def _build_key_set(client_id: str, raw_keys: Any) -> KeySet:
             raise ClientRegistryError(
                 f"{client_id}: key {jwk['kid']!r} is marked use={jwk.get('use')!r}; a client "
                 "key here is a signature key"
+            )
+        # A validity period on a key is honoured by the offline verifier, for an
+        # auditor's key history. This server does not enforce one: a key listed
+        # here authenticates until it is removed. Loading such a key would leave
+        # an operator believing it expires on its own.
+        timed = KEY_VALIDITY_MEMBERS & set(jwk)
+        if timed:
+            raise ClientRegistryError(
+                f"{client_id}: key {jwk['kid']!r} carries {sorted(timed)}. This server does not "
+                "enforce a key's validity period; a registered key is accepted until it is "
+                "removed. Remove a retired key from the registry, and keep its dates in the "
+                "auditor's key file instead."
             )
         alg = jwk.get("alg")
         if alg is not None and alg not in SUPPORTED_SIGNING_ALGS:

@@ -51,6 +51,18 @@ def test_duplicate_kids_within_one_client_are_rejected(registered_client: Regist
         ClientRegistry.from_mapping(_registry_doc(registered_client, jwks=[jwk, dict(jwk)]))
 
 
+@pytest.mark.parametrize("member", ["exp", "nbf", "iat", "revoked"])
+def test_a_registered_key_cannot_carry_a_validity_period(
+    registered_client: RegisteredClient, member: str
+) -> None:
+    """The offline verifier honours ``nbf`` and ``exp`` on a key. This server does
+    not, and a key that looked as if it expired on its own would be a trap."""
+    dated = dict(registered_client.public_jwk) | {member: 1_700_000_000}
+
+    with pytest.raises(ClientRegistryError, match="validity period"):
+        ClientRegistry.from_mapping(_registry_doc(registered_client, jwks=[dated]))
+
+
 def test_unsupported_key_algorithm_is_rejected(registered_client: RegisteredClient) -> None:
     jwk = registered_client.public_jwk
     jwk["alg"] = "HS256"

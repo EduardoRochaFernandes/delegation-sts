@@ -555,7 +555,13 @@ def test_a_non_string_scope_in_a_grant_does_not_crash(chain, proving_settings) -
 def _registry_document(chain) -> dict:
     return {
         "clients": {
-            client_id: {"jwks": entry["keys"], "allowed_scopes": ["read", "write"]}
+            client_id: {
+                "jwks": entry["keys"],
+                "allowed_scopes": ["read", "write"],
+                # As in the registry the chain was issued under: the agent only
+                # starts chains, the two services may be delegated to.
+                "max_delegation_depth": 0 if client_id == "agent" else 4,
+            }
             for client_id, entry in chain["keys"].items()
         }
     }

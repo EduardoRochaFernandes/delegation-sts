@@ -146,13 +146,25 @@ def main() -> int:
     # The auditor's own copy of the keys. Passing the bundle's own keys would be
     # circular -- that was review 0005's critical finding.
     trusted = trusted_keys_from_registry(registry)
-    result = verify_bundle(bundle, trusted_keys=trusted, expected_issuer=settings.issuer)
+    # The service's public keys, as an auditor would fetch them, and the newest
+    # token, as the backend that received it holds it. With both, the verifier
+    # can check the record against what the service itself signed.
+    server_keys = http.get("/jwks.json").json()
+    result = verify_bundle(
+        bundle,
+        trusted_keys=trusted,
+        expected_issuer=settings.issuer,
+        tokens=[t3],
+        server_keys=server_keys,
+    )
     for hop in result.hops:
         if hop["role"] == "root":
             print(f"     [0] ok   {hop['client_id']} obtained a token for {hop['subject']}")
         else:
             print(f"         ok   {hop['delegator']} -> {hop['delegatee']}  scope={hop['scope']}")
     print(f"     => {'PASS' if result.ok else 'FAIL'}")
+    if result.bound:
+        print("     and the service signed a token naming this exact chain")
     print(f"     bundle written to {out}")
 
     print("\n7. Tamper with one stored assertion and verify again.")
@@ -220,14 +232,45 @@ def main() -> int:
     for failure in forged_result.failures:
         print(f"     {failure}")
 
-    print("\n9. What this does NOT prove:")
-    print("     Hash-linking makes tampering detectable, not impossible. Someone who")
-    print("     can rewrite the store can rewrite every link after it too. What they")
-    print("     cannot do is forge a delegator's signature -- and the keys above came")
-    print("     from the auditor, not from the bundle.")
+    print("\n9. A record rewritten by hand, with every signature left alone:")
+    rewritten = json.loads(json.dumps(bundle))
+    rewritten["hops"][0]["audience"] = "https://api.example.com/payments"
+    unnoticed = verify_bundle(rewritten, trusted_keys=trusted, expected_issuer=settings.issuer)
+    noticed = verify_bundle(
+        rewritten,
+        trusted_keys=trusted,
+        expected_issuer=settings.issuer,
+        tokens=[t3],
+        server_keys=server_keys,
+    )
+    print(
+        f"     without the token      => {'PASS' if unnoticed.ok else 'FAIL'}"
+        "  (no delegator signed the audience)"
+    )
+    print(f"     with the service's token => {'PASS' if noticed.ok else 'FAIL'}")
+    for failure in noticed.failures:
+        print(f"     {failure}")
+
+    print("\n10. What this does NOT prove:")
+    print("     What any of these tokens was used for, or whether one was revoked:")
+    print("     nobody signs that. And the service's key is the service: whoever holds")
+    print("     it can sign a token for any chain the delegators' signatures allow.")
+    print("     What they cannot do is forge a delegator's signature -- and both sets")
+    print("     of keys above came from the auditor, not from the bundle.")
     print("=" * 72)
 
-    return 0 if (result.ok and not bad.ok and not forged_result.ok) else 1
+    return (
+        0
+        if (
+            result.ok
+            and result.bound
+            and not bad.ok
+            and not forged_result.ok
+            and unnoticed.ok
+            and not noticed.ok
+        )
+        else 1
+    )
 
 
 if __name__ == "__main__":

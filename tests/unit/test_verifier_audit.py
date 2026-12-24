@@ -310,6 +310,7 @@ def _registry_document(chain, **per_client):
             client_id: {
                 "jwks": entry["keys"],
                 "allowed_scopes": ["read", "write"],
+                "max_delegation_depth": 0 if client_id == "agent" else 4,
                 **per_client.get(client_id, {}),
             }
             for client_id, entry in chain["keys"].items()

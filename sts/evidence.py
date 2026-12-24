@@ -7,6 +7,8 @@ different machine, by a different library, with the STS switched off.
 
 The bundle deliberately contains **no access tokens** — only their records. An
 auditor needs to know what was authorised, not to be handed working credentials.
+The verifier can also check a record against the token the service signed for
+it, and that token is supplied separately, by whoever holds it (ADR 0010).
 """
 
 from __future__ import annotations

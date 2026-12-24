@@ -2,6 +2,8 @@
 
     python -m verifier.verify_chain bundle.json --registry clients.json --issuer URL
     python -m verifier.verify_chain bundle.json --keys trusted_keys.json --issuer URL
+    python -m verifier.verify_chain bundle.json --registry clients.json --issuer URL \
+           --token newest-token.jwt --server-keys server-jwks.json
 
 ``--issuer`` is required as well: a bundle names its own issuer, so one taken
 from a different deployment is perfectly consistent with itself. You say which
@@ -32,18 +34,59 @@ A delegator signs four things: who it delegates to, over which subject, with
 which scope ceiling, and after which earlier hops. A PASS proves those, hop by
 hop: **the delegators authorised a chain of this shape.**
 
-It does not prove that the server issued these tokens. The records in a bundle
-are the server's own account, checked only for consistency, and someone who can
-write a bundle can change them undetected, or type one by hand around a single
-genuine assertion: that any of these tokens existed, and their identifiers; each
-token's audience and its issue and expiry times; whether it was revoked; the
-scope of the first token, which no delegation produced; and each later token's
-exact scope, anywhere inside what was delegated. The output says so every time.
+On its own it does not prove that the server issued these tokens. The records
+in a bundle are the server's own account, checked only for consistency, and
+someone who can write a bundle can change them undetected, or type one by hand
+around a single genuine assertion: that any of these tokens existed, and their
+identifiers; each token's audience and its issue and expiry times; whether it
+was revoked; the scope of the first token, which no delegation produced; and
+each later token's exact scope, anywhere inside what was delegated. The output
+says so every time.
 
-When the trust anchor is the registry file, two of its other facts are used
+Tying it to the token service
+-----------------------------
+An access token is the one thing in a chain the service signs itself, and a
+delegated token carries ``chain_hash``, which commits to every assertion in
+order. Given the newest token (``--token``) and the service's public keys
+(``--server-keys``), the verifier checks that the token is an access token
+signed by the service for this issuer, and that its ``sub``, ``client_id``,
+``aud``, ``scope``, ``act``, ``chain_hash``, ``iat`` and ``exp`` are the
+record's (scope as a set of words, times to the whole second). Then the PASS
+also says: **the service signed a token for this exact chain.** Tokens for
+earlier records can be given as well, and fix those records; given only those,
+the output says the newest record was not matched, and ``--require-bound`` makes
+that a failure.
+
+The token comes from whoever held it, the client or the resource server, and
+the keys from the service's ``/jwks.json`` as *you* fetched it. A key set handed
+over with the bundle is worth what the bundle's own client keys are worth, and
+one that contains a client's key is refused: that client could sign as the
+service. What stays the server's word even then: revocation, and the
+identifier, audience, times and exact scope of any record no token was supplied
+for. And the verifier cannot tell *when* a token was signed; the statement is as
+good as the custody of the service's key.
+
+Keys with a validity period
+---------------------------
+A key in the trusted set may carry ``nbf`` and ``exp`` (seconds since the
+epoch; the JWK members OpenID Federation 1.0 s8.7.2 registered for a key
+history). A hop then verifies only if its token was issued inside the period of
+the key that signed it. This is how a client's old and new keys sit in one file
+after a rotation, without the old one signing for ever. If both carry the same
+``kid``, the one valid at that moment is used.
+
+Cycles
+------
+The server refuses a chain in which a client acts twice, or in which the
+subject of an already delegated token acts on it. Every signature in such a
+chain can be genuine, so the verifier refuses it by the same rule. With the
+registry as trust anchor it also applies each client's ``max_delegation_depth``.
+
+When the trust anchor is the registry file, three of its other facts are used
 too: a client the registry marks inactive is not trusted as a signer (pass
-``--include-inactive`` to audit a chain from before it was disabled), and no
-record may give a client a scope the registry does not allow it.
+``--include-inactive`` to audit a chain from before it was disabled), no record
+may give a client a scope the registry does not allow it, and no client may
+stand deeper in a chain than the registry lets it.
 
 Time, for an audit that happens later
 -------------------------------------
@@ -79,20 +122,23 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import hashlib
 import json
 import math
 import sys
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import jwt as pyjwt
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
-from jwt import PyJWKSet
+from jwt import PyJWK
 
 DELEGATION_TYP = "dlg+jwt"
+#: RFC 9068 s2.1: what the token service puts in the header of an access token.
+ACCESS_TOKEN_TYP = "at+jwt"  # noqa: S105 - a media type, not a secret
 _HASH_SEPARATOR = "|"
 
 #: Must match the server's ``MAX_DELEGATION_LIFETIME``. Duplicated deliberately.
@@ -131,6 +177,11 @@ def _link_hash(previous_chain_hash: str | None, assertion_jwt: str) -> str:
 class Result:
     ok: bool = True
     hops: list[dict[str, Any]] = field(default_factory=list)
+    #: Identifiers of the records matched by an access token the service signed.
+    server_signed: list[str] = field(default_factory=list)
+    #: True when the newest record is one of them: the service signed a token
+    #: naming this exact chain.
+    bound: bool = False
     failures: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
@@ -157,17 +208,95 @@ class _HopFail(Exception):
         self.error = error
 
 
-def _trusted_key(trusted_keys: dict[str, Any], client_id: Any, kid: str):
-    entry = trusted_keys.get(client_id) if isinstance(client_id, str) else None
-    if not entry:
+def _signs(jwk: dict[str, Any]) -> bool:
+    """Whether a JWK is offered as a signature key (RFC 7517 s4.2 and s4.3)."""
+    if jwk.get("use", "sig") != "sig":
+        return False
+    operations = jwk.get("key_ops")
+    return operations is None or (isinstance(operations, list) and "verify" in operations)
+
+
+def _key_in_set(
+    jwk_set: Any, kid: Any, *, moment: float | None = None, skew: int = 0
+) -> tuple[Any, dict[str, Any]] | None:
+    """The one signature key in a JWK Set with this ``kid``, and its JWK.
+
+    ``None`` when there is no such key, when it cannot be read, or when it is
+    not clear which key is meant. A client that kept its ``kid`` across a
+    rotation has two entries under one name; given ``moment``, the one whose
+    validity period contains it is taken. Two that are both valid then, or two
+    with no dates, are no key: choosing would be choosing the signer's validity
+    period for them.
+    """
+    keys = jwk_set.get("keys") if isinstance(jwk_set, dict) else None
+    if not isinstance(keys, list) or not isinstance(kid, str) or not kid:
+        return None
+    matches = [
+        jwk for jwk in keys if isinstance(jwk, dict) and jwk.get("kid") == kid and _signs(jwk)
+    ]
+    if len(matches) > 1 and moment is not None:
+        matches = [jwk for jwk in matches if _outside_key_validity(jwk, moment, skew) is None]
+    if len(matches) != 1:
         return None
     try:
-        for key in PyJWKSet.from_dict(entry).keys:
-            if key.key_id == kid:
-                return key.key
+        return PyJWK.from_dict(matches[0]).key, matches[0]
     except Exception:  # noqa: BLE001 - a malformed trusted set is a usage error
         return None
+
+
+def _trusted_key(
+    trusted_keys: dict[str, Any], client_id: Any, kid: Any, *, moment: float, skew: int
+):
+    entry = trusted_keys.get(client_id) if isinstance(client_id, str) else None
+    return _key_in_set(entry, kid, moment=moment, skew=skew) if entry else None
+
+
+def _public_keys(*sources: Any) -> list[tuple[str, Any]]:
+    """Every readable public key in ``{client_id: {"keys": [...]}}`` documents."""
+    found: list[tuple[str, Any]] = []
+    for source in sources:
+        for client_id, entry in (source if isinstance(source, dict) else {}).items():
+            keys = entry.get("keys") if isinstance(entry, dict) else None
+            for jwk in keys if isinstance(keys, list) else []:
+                with contextlib.suppress(Exception):
+                    found.append((str(client_id), PyJWK.from_dict(jwk).key))
+    return found
+
+
+def _same_public_key(one: Any, other: Any) -> bool:
+    try:
+        return one.public_numbers() == other.public_numbers()
+    except Exception:  # noqa: BLE001 - not two public keys of a kind, so not the same
+        return False
+
+
+def _outside_key_validity(jwk: dict[str, Any], moment: float, skew: int) -> str | None:
+    """Why this key was not valid at ``moment``, or ``None`` if it was.
+
+    ``nbf`` and ``exp`` on a JWK are the members OpenID Federation 1.0 s8.7.2
+    registered for a key history. They are optional: a key without them is valid
+    at any time, which is all this verifier knew before. A value that is present
+    and unreadable fails, because a limit that is silently ignored is worse than
+    none.
+    """
+    not_before, not_after = jwk.get("nbf"), jwk.get("exp")
+    for name in ("nbf", "exp"):
+        # Present is present: `"exp": null` is somebody's limit that did not
+        # survive being written down, not the absence of one.
+        if name in jwk and not _is_time(jwk[name]):
+            return f"its {name} in the trusted set is not a time in seconds since the epoch"
+    if not_before is not None and not_after is not None and not_after < not_before:
+        return "its validity period in the trusted set ends before it begins"
+    if not_after is not None and moment > not_after + skew:
+        return f"the trusted set says it stopped being valid at {int(not_after)}"
+    if not_before is not None and moment < not_before - skew:
+        return f"the trusted set says it was not valid before {int(not_before)}"
     return None
+
+
+def _whole_seconds(moment: datetime) -> int:
+    """Seconds since the epoch, rounded down, without going through a float."""
+    return (moment - datetime(1970, 1, 1, tzinfo=UTC)) // timedelta(seconds=1)
 
 
 def _is_identifier(value: Any) -> bool:
@@ -176,12 +305,13 @@ def _is_identifier(value: Any) -> bool:
 
 def _is_time(value: Any) -> bool:
     """A JSON number that is a real instant: not a bool, not NaN, not infinite."""
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-        and abs(value) < MAX_TIMESTAMP
-    )
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    # Only a float can be NaN or infinite; asking that of a very large integer
+    # converts it to a float first, which raises.
+    if isinstance(value, float) and not math.isfinite(value):
+        return False
+    return abs(value) < MAX_TIMESTAMP
 
 
 def _algorithm_for(key: Any) -> str:
@@ -216,6 +346,10 @@ def verify_bundle(
     as_of: datetime | None = None,
     clock_skew_seconds: int = DEFAULT_CLOCK_SKEW_SECONDS,
     scope_limits: dict[str, set[str]] | None = None,
+    tokens: Any = None,
+    server_keys: Any = None,
+    require_bound: bool = False,
+    depth_limits: dict[str, int] | None = None,
 ) -> Result:
     """Verify every hop in a bundle, oldest first. Always returns a verdict.
 
@@ -230,6 +364,15 @@ def verify_bundle(
         the tolerance the server applied when it accepted the assertions.
     :param scope_limits: client id -> the scopes that client may ever hold, from
         the registry. A record claiming more for a client is refused.
+    :param tokens: access tokens from this chain, as compact JWTs, obtained from
+        whoever held them. Each must be signed by the token service and must
+        agree with its record in every claim. Given together with ``server_keys``.
+    :param server_keys: the token service's JWK Set, as the auditor obtained it
+        from the service's ``/jwks.json`` -- not from whoever supplied the bundle.
+    :param require_bound: fail unless the newest record is matched by a token
+        the service signed. For a caller that reads only the verdict.
+    :param depth_limits: client id -> the deepest position in a chain at which
+        the registry lets that client receive authority.
     """
     result = Result()
     try:
@@ -241,6 +384,10 @@ def verify_bundle(
             result,
             skew=max(0, int(clock_skew_seconds)),
             scope_limits=scope_limits or {},
+            tokens=tokens,
+            server_keys=server_keys,
+            require_bound=require_bound,
+            depth_limits=depth_limits or {},
         )
     except _Stop:
         pass
@@ -250,6 +397,9 @@ def verify_bundle(
         # The property tests fail on this message, so it is a net under the
         # checks above, not a substitute for them.
         result.fail(f"{INTERNAL_ERROR}: {type(exc).__name__}: {exc}")
+    if not result.ok:
+        # Whatever a token matched, a chain that did not verify is tied to nothing.
+        result.bound = False
     return result
 
 
@@ -262,6 +412,10 @@ def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
     *,
     skew: int,
     scope_limits: dict[str, set[str]],
+    tokens: Any = None,
+    server_keys: Any = None,
+    require_bound: bool = False,
+    depth_limits: dict[str, int],
 ) -> None:
     version = bundle.get("version") if isinstance(bundle, dict) else None
     # `True == 1` and `1.0 == 1` in Python; a version is the integer 1.
@@ -274,6 +428,27 @@ def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
     if not isinstance(expected_issuer, str) or not expected_issuer:
         result.fail("no expected issuer supplied; say which deployment is being audited")
         raise _Stop
+
+    # Asked to check tokens, it checks tokens or fails. Dropping the request
+    # because half of it was missing would print the weaker PASS to someone who
+    # believes they asked for the stronger one.
+    checking_tokens = tokens is not None or server_keys is not None
+    if require_bound and not checking_tokens:
+        result.fail(
+            "asked to require a token the service signed, but no token and no service keys "
+            "were supplied"
+        )
+        raise _Stop
+    if checking_tokens:
+        if not isinstance(tokens, list) or not tokens:
+            result.fail("the service's keys were supplied, but no access token to check with them")
+            raise _Stop
+        if not isinstance(server_keys, dict) or not server_keys.get("keys"):
+            result.fail(
+                "an access token was supplied, but not the token service's keys; without "
+                "them its signature cannot be checked"
+            )
+            raise _Stop
 
     issuer = bundle.get("issuer")
     if issuer != expected_issuer:
@@ -393,6 +568,7 @@ def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
     previous_jti = root.get("jti")
     depth_ceiling = MAX_CHAIN_DEPTH
     expected_act: dict[str, Any] | None = None
+    actors: set[Any] = set()
 
     result.hops.append(
         {
@@ -446,14 +622,21 @@ def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
                     "wrong delegator",
                 )
 
+            # The moment the server says it accepted this assertion. Every record
+            # was required to carry a usable time before the hops were walked.
+            issued = _parse_time(hop.get("issued_at"))
+            if issued is None:  # unreachable, as said
+                raise _HopFail("no time to check the assertion against", "bad times")
+
             kid = header.get("kid")
-            key = _trusted_key(trusted_keys, delegator, kid if isinstance(kid, str) else "")
-            if key is None:
+            found = _trusted_key(trusted_keys, delegator, kid, moment=issued.timestamp(), skew=skew)
+            if found is None:
                 raise _HopFail(
                     f"no TRUSTED key for {delegator!r} kid {kid!r} — the bundle's own keys are "
                     "not used",
                     "no trusted key",
                 )
+            key, key_jwk = found
 
             try:
                 claims = pyjwt.decode(
@@ -511,6 +694,24 @@ def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
                     "delegatee mismatch",
                 )
 
+            # The server refuses a chain in which a client acts twice, and one in
+            # which the subject of an already delegated token acts on it. Every
+            # signature in such a chain can be genuine, so nothing above notices;
+            # but the server never issued it, and a bundle that says it did is
+            # not evidence of anything the server would have allowed.
+            if hop.get("client_id") in actors:
+                raise _HopFail(
+                    f"{hop.get('client_id')!r} already acts earlier in this chain; the server "
+                    "refuses a chain in which a client appears twice",
+                    "cycle",
+                )
+            if depth > 1 and hop.get("client_id") == subject:
+                raise _HopFail(
+                    f"{hop.get('client_id')!r} is the subject of this delegated token and "
+                    "cannot also act on it",
+                    "cycle",
+                )
+
             if (grant.get("parent_hash") or None) != (previous_hash or None):
                 raise _HopFail(
                     f"assertion is bound to parent hash {grant.get('parent_hash')!r}, but this "
@@ -535,14 +736,19 @@ def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
             # With the same tolerance the server allowed itself: it accepts an
             # assertion dated slightly ahead of its own clock, or just expired,
             # and evidence it accepted must not fail here for that alone.
-            issued = _parse_time(hop.get("issued_at"))
-            if issued is None:  # unreachable: every record was checked above
-                raise _HopFail("no time to check the assertion against", "bad times")
             if not (iat - skew <= issued.timestamp() <= exp + skew):
                 raise _HopFail(
                     f"assertion was not valid when its token was issued, at "
                     f"{issued.isoformat()} (valid {int(iat)}..{int(exp)}, tolerance {skew}s)",
                     "not valid at that time",
+                )
+            # A key the auditor's file limits in time signs only inside that time.
+            expired = _outside_key_validity(key_jwk, issued.timestamp(), skew)
+            if expired:
+                raise _HopFail(
+                    f"signed by {delegator!r} with key {kid!r}, but {expired}; this token is "
+                    f"recorded as issued at {issued.isoformat()}",
+                    "key not valid at that time",
                 )
             # `nbf`, when the delegator set one, is part of what they signed.
             nbf = claims.get("nbf")
@@ -580,6 +786,16 @@ def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
                     f"chain is {depth} hops deep, above the {depth_ceiling} permitted by the "
                     "assertions in it",
                     "too deep",
+                )
+
+            # The registry's own limit on where in a chain this client may stand,
+            # which the server applies before it looks at the assertion.
+            allowed_depth = depth_limits.get(hop["client_id"])
+            if allowed_depth is not None and depth > min(allowed_depth, MAX_CHAIN_DEPTH):
+                raise _HopFail(
+                    f"{hop['client_id']!r} receives authority {depth} hops deep, and the "
+                    f"registry allows it at most {allowed_depth}",
+                    "too deep for this client",
                 )
 
             recomputed = _link_hash(previous_hash, raw)
@@ -639,6 +855,17 @@ def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
         previous_scope = token_scope
         expected_delegator = hop.get("client_id")
         previous_jti = jti
+        actors.add(hop.get("client_id"))
+
+    if checking_tokens:
+        client_keys = _public_keys(trusted_keys, bundle.get("client_keys"))
+        _check_tokens(tokens, server_keys, hops, issuer, result, skew=skew, clients=client_keys)
+        if require_bound and not result.bound:
+            result.fail(
+                "no token the service signed was supplied for the newest record, "
+                f"{hops[-1]['jti']}, and one was required"
+            )
+            raise _Stop
 
     if as_of is not None:
         newest = hops[-1]
@@ -654,6 +881,167 @@ def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
                 f"{begins.isoformat()} to {ends.isoformat()}"
             )
             raise _Stop
+
+
+def _signed_view(record: dict[str, Any]) -> dict[str, Any]:
+    """What the token service signs into an access token for this record.
+
+    Without ``iss`` and ``jti``: the issuer is checked on its own, and the
+    identifier is how the record was found.
+    """
+    issued, expires = _parse_time(record.get("issued_at")), _parse_time(record.get("expires_at"))
+    return {
+        "sub": record.get("subject"),
+        "aud": record.get("audience"),
+        "client_id": record.get("client_id"),
+        "iat": _whole_seconds(issued) if issued else None,
+        "exp": _whole_seconds(expires) if expires else None,
+        "scope": sorted(_scope_of(record) or set()),
+        "act": record.get("act") or None,
+        "chain_hash": record.get("chain_hash") or None,
+    }
+
+
+def _token_view(claims: dict[str, Any]) -> dict[str, Any]:
+    """The same fields, read out of a verified access token."""
+    scope = claims.get("scope", "")
+    return {
+        "sub": claims.get("sub"),
+        "aud": claims.get("aud"),
+        "client_id": claims.get("client_id"),
+        "iat": claims.get("iat"),
+        "exp": claims.get("exp"),
+        # The service writes scope as one string. Anything else matches no
+        # record, even a list that happens to hold the same words.
+        "scope": sorted(set(scope.split())) if isinstance(scope, str) else ("not a string", scope),
+        "act": claims.get("act") or None,
+        "chain_hash": claims.get("chain_hash") or None,
+    }
+
+
+def _check_tokens(
+    tokens: list[Any],
+    server_keys: dict[str, Any],
+    hops: list[dict[str, Any]],
+    issuer: str,
+    result: Result,
+    *,
+    skew: int,
+    clients: list[tuple[str, Any]],
+) -> None:
+    """Tie records to access tokens the token service signed.
+
+    Everything above this point is about what the *delegators* signed. A record
+    is the server's account of a token, and nothing so far shows the server ever
+    gave that account: someone who can write a bundle can write the records. An
+    access token is the one thing in a chain that the server signs itself, and
+    it carries the chain hash, which commits to every assertion in order. So a
+    token for the newest record, verified with the service's own key, shows the
+    service issued a token for exactly this chain.
+
+    Run after the hops, so each record's chain hash has already been recomputed
+    from the assertions: matching the token's ``chain_hash`` to the record's is
+    then matching it to the chain itself.
+    """
+    by_jti = {hop["jti"]: hop for hop in hops}
+    for number, raw in enumerate(tokens, start=1):
+        label = f"access token {number}"
+        if not isinstance(raw, str) or not raw:
+            result.fail(f"{label} is not a JWT")
+            raise _Stop
+        try:
+            header = pyjwt.get_unverified_header(raw)
+        except Exception as exc:  # noqa: BLE001
+            result.fail(f"{label} is not a well-formed JWT")
+            raise _Stop from exc
+
+        # RFC 9068 s2.1. A key that signs access tokens may sign other things
+        # some day; only an access token is evidence of an access token.
+        typ = header.get("typ")
+        if not isinstance(typ, str) or typ.lower() != ACCESS_TOKEN_TYP:
+            result.fail(f"{label} has typ {typ!r}; it is not an access token")
+            raise _Stop
+
+        kid = header.get("kid")
+        found = _key_in_set(server_keys, kid)
+        if found is None:
+            result.fail(
+                f"{label} is signed with key {kid!r}, which is not among the token service's "
+                "keys you supplied"
+            )
+            raise _Stop
+        key, key_jwk = found
+        # A client's key in the service's key set would let that client sign as
+        # the service, and it only takes handing the verifier the wrong file.
+        # The verifier holds every client key, so it can tell.
+        owner = next((name for name, known in clients if _same_public_key(key, known)), None)
+        if owner is not None:
+            result.fail(
+                f"{label} is signed with a key that is also client {owner!r}'s. A service "
+                "key set that contains a client's key lets that client sign as the service; "
+                "check where the file came from"
+            )
+            raise _Stop
+        try:
+            claims = pyjwt.decode(
+                raw,
+                key=key,
+                # Decided by the key, never by the token's own header.
+                algorithms=[_algorithm_for(key)],
+                # The token is long dead by the time anyone audits it; what matters
+                # is that it was signed, and what was signed into it.
+                options={
+                    "verify_aud": False,
+                    "verify_exp": False,
+                    "verify_nbf": False,
+                    "verify_iat": False,
+                    "require": ["iss", "sub", "exp", "iat", "jti"],
+                },
+            )
+        except Exception as exc:  # noqa: BLE001 - whatever went wrong, it did not verify
+            result.fail(f"{label}: signature does not verify with the service's key ({exc})")
+            raise _Stop from exc
+
+        if claims.get("iss") != issuer:
+            result.fail(f"{label} was issued by {claims.get('iss')!r}, not by this deployment")
+            raise _Stop
+
+        jti = claims.get("jti")
+        record = by_jti.get(jti) if isinstance(jti, str) else None
+        if record is None:
+            result.fail(
+                f"{label} ({jti!r}) is genuine but belongs to no record in this bundle; it is "
+                "evidence for some other token"
+            )
+            raise _Stop
+
+        expected, signed = _signed_view(record), _token_view(claims)
+        differing = sorted(name for name in expected if expected[name] != signed[name])
+        if differing:
+            first = differing[0]
+            result.fail(
+                f"record {jti} does not match the token the service signed: {', '.join(differing)} "
+                f"differ (record says {first}={expected[first]!r}, the token says "
+                f"{signed[first]!r})"
+            )
+            raise _Stop
+
+        iat = claims.get("iat")
+        if not _is_time(iat):  # unreachable: it equals a record time checked above
+            result.fail(f"{label} has no usable iat")
+            raise _Stop
+        expired = _outside_key_validity(key_jwk, iat, skew)
+        if expired:
+            result.fail(f"{label} is signed with service key {kid!r}, but {expired}")
+            raise _Stop
+
+        if jti not in result.server_signed:
+            result.server_signed.append(jti)
+        for shown in result.hops:
+            if shown.get("jti") == jti:
+                shown["server_signed"] = True
+
+    result.bound = hops[-1]["jti"] in result.server_signed
 
 
 def _render(result: Result, bundle: Any) -> str:
@@ -672,6 +1060,10 @@ def _render(result: Result, bundle: Any) -> str:
                 lines.append(f"           link:  {hop.get('chain_hash')}")
             else:
                 lines.append(f"           error: {hop.get('error')}")
+        if hop.get("server_signed"):
+            lines.append(
+                "           token: signed by the token service, and it matches this record"
+            )
         if hop.get("revoked_at"):
             lines.append(f"           REVOKED at {hop['revoked_at']}, according to the server")
     lines.append("")
@@ -683,11 +1075,37 @@ def _render(result: Result, bundle: Any) -> str:
         lines.append("PASS - every hop is signed, with a key you supplied, by the party that")
         lines.append("       had to authorise it; every link recomputes; scope never widens.")
         lines.append("")
-        lines.append("       Taken on the server's word, because no delegator signs them:")
-        lines.append("       that these tokens were issued at all, and their identifiers;")
-        lines.append("       each token's audience and times, and whether it was revoked;")
-        lines.append("       the first token's scope, and each later token's exact scope")
-        lines.append("       within what was delegated.")
+        if result.bound:
+            lines.append("       The token service signed the newest token, with a key you")
+            lines.append("       supplied, and that token names this exact chain: its chain hash")
+            lines.append("       covers every assertion above, in order. So the service signed")
+            lines.append("       for this chain, and a bundle put together by hand would have")
+            lines.append("       no such token.")
+            lines.append("")
+            lines.append("       Still on the server's word: whether anything was revoked, and,")
+            lines.append("       for each record not marked as matched by a signed token, its")
+            lines.append("       identifier, audience, times and exact scope.")
+        elif result.server_signed:
+            lines.append("       The token service signed a token for each record marked above.")
+            lines.append("       None was supplied for the newest record, so this does not show")
+            lines.append("       that the service issued a token for the whole chain. Pass the")
+            lines.append("       newest access token with --token to check that, and add")
+            lines.append("       --require-bound to fail when it is missing.")
+            lines.append("")
+            lines.append("       Still on the server's word: whether anything was revoked, and,")
+            lines.append("       for each record not marked, that its token was issued at all,")
+            lines.append("       its identifier, audience, times and exact scope.")
+        else:
+            lines.append("       Taken on the server's word, because no delegator signs them:")
+            lines.append("       that these tokens were issued at all, and their identifiers;")
+            lines.append("       each token's audience and times, and whether it was revoked;")
+            lines.append("       the first token's scope, and each later token's exact scope")
+            lines.append("       within what was delegated.")
+            lines.append("")
+            lines.append("       Nothing here was checked against a token the service signed.")
+            lines.append("       To check that it issued a token for this chain, pass the")
+            lines.append("       newest access token with --token and the service's keys with")
+            lines.append("       --server-keys.")
     else:
         lines.append("FAIL")
         for failure in result.failures:
@@ -732,7 +1150,28 @@ def scope_limits_from_registry(registry: Any) -> dict[str, set[str]]:
     return limits
 
 
+def depth_limits_from_registry(registry: Any) -> dict[str, int]:
+    """client id -> the deepest chain position the registry gives that client.
+
+    A missing value is 0, as it is for the server: such a client can start a
+    chain and can never be delegated to.
+    """
+    clients = registry.get("clients") if isinstance(registry, dict) else None
+    limits: dict[str, int] = {}
+    for client_id, entry in (clients if isinstance(clients, dict) else {}).items():
+        depth = entry.get("max_delegation_depth", 0) if isinstance(entry, dict) else 0
+        if isinstance(depth, int) and not isinstance(depth, bool):
+            limits[client_id] = depth
+    return limits
+
+
 def main(argv: list[str] | None = None) -> int:
+    # A bundle is somebody else's text. On a console that cannot show a
+    # character in it, print an escape and keep the verdict.
+    for stream in (sys.stdout, sys.stderr):
+        with contextlib.suppress(Exception):
+            stream.reconfigure(errors="backslashreplace")  # type: ignore[union-attr]
+
     parser = argparse.ArgumentParser(
         prog="verify_chain", description="Verify a delegation chain offline."
     )
@@ -771,21 +1210,58 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="with --registry: also trust clients the registry marks inactive",
     )
+    parser.add_argument(
+        "--token",
+        type=Path,
+        action="append",
+        help="a file holding an access token from this chain, as the client or the resource "
+        "server received it. Give the newest one to show the service issued a token for this "
+        "chain; repeat the option for earlier ones. Needs --server-keys.",
+    )
+    parser.add_argument(
+        "--server-keys",
+        type=Path,
+        help="the token service's JWK Set, as YOU fetched it from its /jwks.json - not as "
+        "handed over with the bundle. Needs --token.",
+    )
+    parser.add_argument(
+        "--require-bound",
+        action="store_true",
+        help="fail unless the newest record is matched by a token the service signed. "
+        "Without it, a run that was given only earlier tokens still exits 0.",
+    )
     parser.add_argument("--json", action="store_true", help="machine-readable output")
     args = parser.parse_args(argv)
+    if bool(args.token) != bool(args.server_keys):
+        print("--token and --server-keys are used together", file=sys.stderr)
+        return 2
+    if args.require_bound and not args.token:
+        print("--require-bound needs --token and --server-keys", file=sys.stderr)
+        return 2
 
     limits: dict[str, set[str]] | None = None
+    depths: dict[str, int] | None = None
+    tokens: list[str] | None = None
+    server_keys: Any = None
     issuer = args.issuer.rstrip("/")  # the server drops a trailing slash too
     try:
-        bundle = json.loads(args.bundle.read_text(encoding="utf-8"))
+        # "utf-8-sig": Windows tools put a byte-order mark in front of UTF-8, and
+        # a genuine token saved that way is still a genuine token.
+        bundle = json.loads(args.bundle.read_text(encoding="utf-8-sig"))
+        if args.token:
+            tokens = [path.read_text(encoding="utf-8-sig").strip() for path in args.token]
+            server_keys = json.loads(args.server_keys.read_text(encoding="utf-8-sig"))
+            if not isinstance(server_keys, dict) or not isinstance(server_keys.get("keys"), list):
+                raise ValueError("--server-keys must be a JWK Set: an object with a 'keys' list")
         if args.keys:
-            trusted = json.loads(args.keys.read_text(encoding="utf-8"))
+            trusted = json.loads(args.keys.read_text(encoding="utf-8-sig"))
             if not isinstance(trusted, dict):
                 raise ValueError("--keys must be an object mapping client id to a JWK Set")
         else:
-            registry = json.loads(args.registry.read_text(encoding="utf-8"))
+            registry = json.loads(args.registry.read_text(encoding="utf-8-sig"))
             trusted = keys_from_registry(registry, include_inactive=args.include_inactive)
             limits = scope_limits_from_registry(registry)
+            depths = depth_limits_from_registry(registry)
     except (OSError, json.JSONDecodeError, ValueError, RecursionError) as exc:
         print(f"cannot read input: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
@@ -805,6 +1281,10 @@ def main(argv: list[str] | None = None) -> int:
         as_of=as_of,
         clock_skew_seconds=args.skew,
         scope_limits=limits,
+        tokens=tokens,
+        server_keys=server_keys,
+        require_bound=args.require_bound,
+        depth_limits=depths,
     )
 
     if args.json:
@@ -812,6 +1292,8 @@ def main(argv: list[str] | None = None) -> int:
             json.dumps(
                 {
                     "ok": result.ok,
+                    "bound_to_a_token_the_service_signed": result.bound,
+                    "server_signed": result.server_signed,
                     "hops": result.hops,
                     "failures": result.failures,
                     "warnings": result.warnings,

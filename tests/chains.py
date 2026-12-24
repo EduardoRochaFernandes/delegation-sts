@@ -61,10 +61,11 @@ def build_chain(*, client_alg: str = "ES256", server_alg: str = "ES256") -> dict
         }
     )
     tokens, assertions = TokenStore(), AssertionStore()
+    keystore = KeyStore(alg=server_alg)
     http = TestClient(
         create_app(
             settings=settings,
-            keystore=KeyStore(alg=server_alg),
+            keystore=keystore,
             registry=registry,
             token_store=tokens,
             assertion_store=assertions,
@@ -118,4 +119,10 @@ def build_chain(*, client_alg: str = "ES256", server_alg: str = "ES256") -> dict
         ),
         # What an auditor would have obtained out of band.
         "keys": trusted_keys_from_registry(registry),
+        # The service's published keys, as an auditor would have fetched them.
+        "server_keys": http.get("/jwks.json").json(),
+        # For tests that need to sign as the service, or to export another chain.
+        "keystore": keystore,
+        "token_store": tokens,
+        "assertion_store": assertions,
     }
