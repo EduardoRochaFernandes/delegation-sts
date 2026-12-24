@@ -96,13 +96,13 @@ rule, build the fixture so that *only* that rule can make it pass.
 
 `tools/mutate.py` reports four outcomes per protection. At the end of Phase 5:
 78 mutations, 70 killed, 8 equivalent, none surviving. After the fixes in
-[review 0007](reviews/0007-after-publication.md): 115, 107 killed, the same 8
-equivalent, none surviving.
+[review 0007](reviews/0007-after-publication.md): 115, then 156 with a fifth
+target for the registry's rules; 146 killed, 10 equivalent, none surviving.
 
 - **killed** — a test fails when the check is removed, and the harness names it.
   The protection is tested.
 - **equivalent** — removing the check alone cannot change any outcome, because
-  another check covers it. Eight are labelled, each with the reason, and each
+  another check covers it. Every one is labelled with the reason, and each
   demonstrated rather than assumed. A wrongly labelled equivalent is an untested
   protection hiding behind a comment.
 - **SURVIVED** — every test still passed. The protection has no test.

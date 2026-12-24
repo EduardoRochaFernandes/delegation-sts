@@ -71,6 +71,8 @@ signs a short statement and hands it over with the token.
 | `dlg.scope` | Space-separated ceiling on what the new token may carry |
 | `dlg.max_depth` | How many hops deep the chain may ever go, counted from the first. The smallest value in a chain wins |
 | `dlg.parent_hash` | The `chain_hash` of the token being delegated. Omitted on the first hop. Binds the assertion to one position in one chain |
+| `dlg.token_jti` | Optional. The `jti` of the one token being delegated. If present, the exchange is refused for any other token. Without it a first-hop assertion can be spent on any token its delegator holds for that subject. A deployment may require it; the metadata member `delegation_assertion_token_binding_required` says whether this one does |
+| `dlg.resource` | Optional. The resource, or list of resources, this authority may reach **from this hop to the end of the chain**. If present, this exchange and every later one is refused for any other target; a later delegator may narrow the list and cannot widen it. Without it that is limited only by the registry |
 
 **Who must sign** is decided by the chain, never by the request: for the first
 hop, the client the token was issued to; after that, the most recent actor.
@@ -112,8 +114,9 @@ unknown, expired, revoked, not yours, wrong proof — all return the same
 ## 5. Introspection, revocation
 
 `POST /introspect` (RFC 7662) and `POST /revoke` (RFC 7009), each with `token`.
-A token is visible to the client it was issued to, and to clients the registry
-flags `may_introspect`; only the holder can revoke. Revoking a token withdraws
+A token is visible to the client it was issued to, to a client whose
+`may_introspect_audiences` names the resource it is addressed to, and to clients
+the registry flags `may_introspect`; only the holder can revoke. Revoking a token withdraws
 every token derived from it. A call about someone else's token is answered as if
 the token did not exist: `{"active": false}`, or `200` with nothing changed.
 That last one departs from RFC 7009 §2.1, which says such a request "is refused
@@ -123,7 +126,7 @@ and the client is informed"; saying so would confirm the token exists.
 
 ```
 POST /evidence
-token = <an access token you hold, or any token if you may_introspect>
+token = <an access token you hold, or one you may introspect>
 ```
 
 Returns the bundle for the chain behind that token:
@@ -171,7 +174,10 @@ subject is the chain's subject; it names the client the record says received the
 token; its `parent_hash` is the previous link; it was valid when the record says
 the token was issued; the chain is no deeper than every `max_depth` allows; the
 `chain_hash` recomputes; the recorded scope is within the grant and no wider
-than the previous hop; and the `act` chain matches the hops walked.
+than the previous hop; and the `act` chain matches the hops walked. Where the
+assertion carries `dlg.token_jti`, the hop must hang from the record with that
+identifier, and where it carries `dlg.resource`, that record and every later one
+must be addressed to one of those resources.
 
 Two rules are the server's own and are repeated here, because every signature in
 a chain that breaks them can be genuine: no client acts twice in one chain, and
@@ -218,11 +224,14 @@ members in the registry it runs from; see
 
 ### 7.4 What the registry adds
 
-With `--registry` the verifier also applies three things the registry says: a
+With `--registry` the verifier also applies four things the registry says: a
 client marked inactive is not a trusted signer, no record may hold a scope
-outside its client's `allowed_scopes`, and no client may stand deeper in a chain
-than its `max_delegation_depth`. It does not re-apply `serves_audiences` or
-`may_target_audiences`: those are about audiences, which no delegator signs.
+outside its client's `allowed_scopes`, no client may stand deeper in a chain
+than its `max_delegation_depth`, and no hop may involve a client — as
+delegator, as delegatee or as the chain's subject — whose `valid_until` had
+passed when the hop's token was issued. It does not re-apply `serves_audiences`,
+`may_request_audiences` or `may_target_audiences`: those are about audiences,
+which no delegator signs unless it uses `dlg.resource`.
 
 What all of this proves, and the list of what it does not, is in
 [threat-model.md](threat-model.md) and is printed with every PASS.

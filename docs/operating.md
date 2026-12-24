@@ -104,6 +104,9 @@ shared `.env` are ignored rather than fatal.
 | `client_registry_path` | *(none)* | The registry file |
 | `resource_audiences` | *(empty)* | Cannot contain the issuer or this server's own endpoints |
 | `require_delegation_assertions` | **true** | Turning it off returns the server to RFC 8693's unproven chain. A weakening, not a neutral option |
+| `require_token_bound_delegation` | false | When true, every hop assertion must name the token it delegates (`dlg.token_jti`). A delegator may always send it, and then it is enforced. Off by default because it breaks clients that do not |
+| `require_audience_entitlements` | false | When true, a client with no `may_request_audiences` or `may_target_audiences` list may have no resource, where by default it may have any. Turns the registry into an allow-list |
+| `require_client_governance` | false | When true, the server refuses a registry in which any client lacks an `owner`, a `purpose` or an `approved_by` |
 | `replay_cache_max_entries(_per_client)` | 50000 / 2000 | Per-client quota exists so one client cannot lock out the rest. Every authenticated request spends an entry for the life of its assertion, which is its remaining lifetime plus the clock tolerance. That caps one client at roughly 2000 ÷ (assertion lifetime + 60) requests a second: about 16 with 60-second assertions, under 6 with 300-second ones. A resource server that introspects on every call should use short assertions or a larger quota |
 | `token_store_max(_per_client)` | 50000 / 2000 | Same reason. Expired records are kept as evidence until space is needed, and then the oldest goes first. A client at its own quota displaces only its own expired records |
 
@@ -122,20 +125,57 @@ private key material. See [clients.example.json](../clients.example.json).
 | `allowed_scopes` | Ceiling on what this client may ever hold |
 | `max_delegation_depth` | The deepest position in a chain at which this client may **receive** authority: 1 lets it take a first hop, 0 means it can never be delegated to. It does not limit what the client may delegate onward — the client that starts a chain needs only 0 |
 | `serves_audiences` | Resources this client **is**, so it may act on tokens addressed to them |
-| `may_target_audiences` | Resources it may aim an exchanged token at. Empty means any configured one — opt-in tightening, off by default |
-| `may_introspect` | Lets it introspect **other** clients' tokens. A resource server needs it; an agent does not. It does not grant revocation |
+| `may_request_audiences` | Resources it may ask a token for in its own name, including by exchanging a token it holds itself. Absent, or `null`, means any configured one; a list that is written is the list, and an empty list means none |
+| `may_target_audiences` | Resources it may aim an *exchanged* token at. Absent, or `null`, means any configured one; an empty list means none. **Changed:** an empty list used to mean any |
+| `may_introspect_audiences` | Lets it introspect, and export evidence for, tokens **addressed to these resources**, whoever holds them. What a resource server needs. It does not grant revocation |
+| `may_introspect` | The global form of the same right: every client's tokens, for every resource. Prefer the list above; `sts.review` reports every client that has this |
+| `owner`, `purpose`, `approved_by` | Who answers for this identity, why it exists and who agreed to it. One line of text each. Optional unless `require_client_governance` is set; `owner` and `approved_by` may never be the same party |
+| `valid_until` | An ISO 8601 date or date and time, UTC unless it says otherwise. A bare date is the last day the client works, to the end of that day. After it the client cannot authenticate, its assertions are no longer accepted, and no chain that acts for it or through a token it holds can be extended — as if it were inactive. Checked on every request. It does not revoke tokens already issued, and a client that has expired cannot revoke its own |
 | `active` | Must be a real boolean. `"false"` as a string is refused, because `bool("false")` is `True` |
 
-Any other field is refused, so a misspelt one cannot be silently ignored, and a client id may not begin with `dlg:`.
+Any other field is refused, so a misspelt one cannot be silently ignored, and a client id may not begin with `dlg:`. A member written twice in one object is refused, where a JSON parser would quietly keep the second. Names are one line of printable text and a resource has no whitespace in it, so that nothing in the file can be mistaken for something else when it is printed.
+
+A list that names a resource the server does not serve is not an error, but it
+refuses everything for that client and looks on the wire like any other
+refusal. The server logs a warning for each at start-up.
+
+**Upgrading a registry written for an earlier version:** `"may_target_audiences": []`
+used to mean "any resource" and now means "none". Remove the member to keep the
+old behaviour.
+
+### Reviewing the registry
+
+```powershell
+.\.venv\Scripts\python.exe -m sts.review clients.json
+.\.venv\Scripts\python.exe -m sts.review clients.json --expiring-within 60 --fail-on-findings
+```
+
+Prints the registry as an access review: for each client, who owns it and
+everything it may do, and under it what a reviewer should be told. No owner,
+purpose or approver; no end date, or one that has passed or is near; a client
+switched off and still registered; more than one key; global introspection; an
+audience list nobody wrote; introspection of a resource it does not serve.
+
+It uses the server's own loader, so a registry it cannot read is one the server
+would not start from, and it contacts nothing. (A server run with
+`require_client_governance` refuses a little more: a client with no owner,
+purpose or approver, which here is a finding.) `--json` is for a script;
+`--fail-on-findings` exits 1 when there is anything to report, which makes it a
+check for the pipeline that changes the file. What it produces is the list a
+reviewer reads, not evidence that anyone read it:
+[governance.md](governance.md) says where that line is.
 
 ## Getting evidence out, and verifying it
 
 `POST /evidence` with a token returns the bundle for the chain behind it: the
 token records, the signed assertion for each hop, and the public keys involved.
 It contains **no access tokens**. The caller authenticates like any other
-request, and must be the client the token was issued to or one flagged
-`may_introspect`; everyone else gets the same answer as for a token that does
-not exist. [ADR 0008](adr/0008-evidence-export.md) has the reasoning, and
+request, and must be the client the token was issued to, one whose
+`may_introspect_audiences` names the resource the token is addressed to, or one
+flagged `may_introspect`; everyone else gets the same answer as for a token that
+does not exist. A bundle is the whole chain behind the token, so a reader
+entitled to the last token sees the records of the earlier ones too, including
+ones addressed elsewhere. [ADR 0008](adr/0008-evidence-export.md) has the reasoning, and
 `demo.live` shows the call being made.
 
 Records live in process memory. They are kept after a token expires, until
@@ -168,7 +208,7 @@ Invoke-RestMethod http://127.0.0.1:8000/jwks.json | ConvertTo-Json -Depth 5 | Se
 
 | Option | |
 |---|---|
-| `--registry FILE` | The trust anchor: the deployment's client registry, taken from wherever it is kept under change control, **not** from the server being audited. A client it marks inactive is not trusted as a signer, no record may give a client a scope it does not allow, and no client may stand deeper in a chain than its `max_delegation_depth` (0 when absent, as for the server) |
+| `--registry FILE` | The trust anchor: the deployment's client registry, taken from wherever it is kept under change control, **not** from the server being audited. A client it marks inactive is not trusted as a signer, no record may give a client a scope it does not allow, no client may stand deeper in a chain than its `max_delegation_depth` (0 when absent, as for the server), and no hop may involve a client whose `valid_until` had passed when the hop's token was issued |
 | `--keys FILE` | The alternative anchor: `{client_id: {"keys": [jwk, …]}}`, for keys obtained from each client directly. A key may carry `nbf` and `exp`; see "When a client rotates its key" below |
 | `--token FILE` | An access token from the chain, as its holder received it. Give the newest to learn whether the service issued a token for this chain; repeat the option for earlier ones. Needs `--server-keys` |
 | `--server-keys FILE` | The service's JWK Set, as **you** saved it from `/jwks.json`. Needs `--token`. A set that contains one of the clients' keys is refused |
@@ -254,6 +294,10 @@ it exits 0 when both happened as they should. The server stays up on
 | Tokens stop verifying after a restart | Keys are regenerated. Expected |
 | Every request, health check included, is `503`, and the log says `STS is NOT serving` | An environment variable asks for more than one worker. Run one |
 | A revoked token still passes signature checks | Expected, and inherent to self-contained tokens. Anything needing prompt revocation must introspect |
+| A client that worked yesterday is `invalid_client` today, and the audit log says `client_unknown_or_inactive` | Its `valid_until` has passed. `python -m sts.review` shows it as expired |
+| `invalid_target` for a resource that exists | The client's `may_request_audiences` or `may_target_audiences` does not list it, or the deployment requires those lists and the client has none. The answer is deliberately the same as for an unknown resource; the audit log tells them apart, as `reason=target_not_entitled` and `reason=target_unknown` |
+| An exchange is refused and the audit log says `subject_party_inactive` | The client the chain acts for, or the one holding the token, has been switched off or has passed its `valid_until` |
+| A hop proof is refused and the audit log says `delegation_token_mismatch` or `delegation_resource_not_granted` | The delegator named a token, or a destination, and the exchange used another |
 | The registry is refused with "does not enforce a key's validity period" | A JWK in it carries `iat`, `nbf`, `exp` or `revoked`. Those belong in the auditor's `--keys` file |
 | The verifier says a token "is signed with key …, which is not among the token service's keys" | The key set was saved after that key left `/jwks.json`, or before a restart replaced it, or it is another deployment's |
 | The verifier says a record "does not match the token the service signed" | The bundle was altered after export, or the token belongs to a different record than the one it was filed with. The message names the claims that differ |

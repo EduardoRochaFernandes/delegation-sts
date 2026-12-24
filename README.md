@@ -84,11 +84,17 @@ the server, and verifies the evidence in a third process. Abridged output:
                 error: bad signature
 
 11. The newest record's audience rewritten, every signature left alone.
-    Without the token: PASS - no delegator signed the audience.
+    The delegator had signed where its authority could go:
+
+       [2] FAIL ? -> ?
+                error: audience outside delegation
+
+12. The newest record's expiry moved two minutes earlier.
+    Without the token: PASS - no delegator signs when a token expires.
     With the token the service signed:
 
      FAIL
-       - record … does not match the token the service signed: aud differ
+       - record … does not match the token the service signed: exp differ
 ```
 
 ## How it works
@@ -121,8 +127,10 @@ Three things make a chain checkable:
 1. **The delegator signs; the delegatee presents.** A hop needs a short-lived
    JWT (`typ: dlg+jwt`) signed by the party handing authority on, naming who
    receives it, over which subject, with which scope, and for how many further
-   hops. Who that signer has to be is decided by the chain itself, never by the
-   request, so a client cannot authorise itself to act on someone else's token.
+   hops. It may also name the one token being delegated and the resources the
+   authority may ever reach. Who that signer has to be is decided by the chain itself,
+   never by the request, so a client cannot authorise itself to act on someone
+   else's token.
 2. **Scope only narrows.** A token's scope is bounded three times: by the token
    it came from, by what the receiving client is registered for, and by what the
    delegator actually granted.
@@ -165,7 +173,8 @@ signed for it with a key you supplied; the hops are in the order the chain
 claims; and no hop holds more scope than it was given. In short, **the
 delegators authorised a chain of this shape.** That does *not* mean the server
 issued these tokens. A delegator signs who it delegates to, over which subject,
-up to which scope, after which earlier hops. Everything else in a bundle is the
+up to which scope, after which earlier hops — and, if it chooses, which token
+and which resources the authority may reach. Everything else in a bundle is the
 server's own record, and someone able to write a bundle can change it, or type a
 bundle by hand around a single genuine assertion from the client that started
 the chain, and it still verifies. (A bundle with no delegation in it has nothing
@@ -236,7 +245,8 @@ and SPIFFE are covered in [docs/prior-art.md](docs/prior-art.md).
 | [RFC 7662](https://www.rfc-editor.org/rfc/rfc7662) Introspection, [RFC 7009](https://www.rfc-editor.org/rfc/rfc7009) Revocation | Owner-scoped; revoking a token withdraws everything delegated from it |
 | [RFC 8707](https://www.rfc-editor.org/rfc/rfc8707) Resource indicators | One `resource` per token |
 | [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693) Token Exchange | Delegation only; impersonation is not implemented |
-| Signed hop assertions, hash-linked chain, evidence export, offline verifier | This project's own |
+| Signed hop assertions, hash-linked chain, evidence export, offline verifier | This project's own. A delegator may also name the one token it delegates and the resources its authority may reach, to the end of the chain |
+| Client ownership, end dates, per-client audience limits, access review | This project's own: registry fields the server enforces, and `python -m sts.review` |
 | JWK `nbf` / `exp` ([OpenID Federation 1.0 §8.7.2](https://openid.net/specs/openid-federation-1_0.html#name-federation-historical-keys-res)) | Read by the verifier only, on client keys and on the service's, for a history of keys. The server's registry refuses them |
 
 ## What it does not do
@@ -248,8 +258,11 @@ and SPIFFE are covered in [docs/prior-art.md](docs/prior-art.md).
   restart, and the server must run as a **single worker process**.
 - **No sender-constrained tokens**, no rate limiting, no dynamic client
   registration.
-- **A delegator cannot say where its authority may be taken.** It bounds the
-  scope and the depth; the target audience is limited only by the registry.
+- **It is not an identity governance platform.** The registry records who owns
+  each client, why, who approved it and until when, and `python -m sts.review`
+  prints it as an access review; there is no directory behind those names, no
+  joiner-mover-leaver process and no federation.
+  [docs/governance.md](docs/governance.md) says where the line is.
 - It is **not a replacement for Keycloak, Hydra or Authentik**.
 
 ## Tests
@@ -263,7 +276,7 @@ about refusals.
 | `tests/negative` | Bad input is refused, including property-based tests that state rules ("no altered assertion ever verifies") and let Hypothesis look for counter-examples |
 | `tests/interop` | PyJWT, which shares no code with the server, accepts its tokens; both demos run end to end |
 | `tests/differential` | Same requests against a real Keycloak |
-| `tools/mutate.py` | Removes a listed set of security checks one at a time — in the verifier, the hop-assertion code, the exchange and the evidence path — and requires a test to notice each. A test that survives its own mutation is decoration |
+| `tools/mutate.py` | Removes a listed set of security checks one at a time — in the verifier, the hop-assertion code, the exchange, the evidence path and the registry's rules — and requires a test to notice each. A test that survives its own mutation is decoration |
 
 ```powershell
 .\check.ps1                                   # format, lint, every layer   (./check.sh elsewhere)
@@ -326,6 +339,7 @@ failure modes.
 | Which published requirements this meets, and which it does not | [docs/requirements.md](docs/requirements.md) |
 | Why each design decision was made | [docs/adr/](docs/adr/) |
 | What is defended, with the test for each, and what is not | [docs/threat-model.md](docs/threat-model.md) |
+| Who answers for an identity, how the registry is reviewed, and what that does and does not make true of a control framework | [docs/governance.md](docs/governance.md), [docs/control-mapping.md](docs/control-mapping.md) |
 | How the work was done and checked | [docs/workflow.md](docs/workflow.md), [docs/reviews/](docs/reviews/) |
 | The phases and what each delivered | [docs/roadmap.md](docs/roadmap.md) |
 | A five-minute walkthrough to present | [docs/demo-script.md](docs/demo-script.md) |

@@ -133,6 +133,82 @@ the mutation target that covers `sts/app.py` run again, 10 mutations, 9 killed
 and 1 equivalent, which brings the list to 115 with 107 killed and the same 8
 equivalent; and both demos.
 
+## Second addendum: the declared gaps that were within reach
+
+The same evaluation reproduced, at runtime, five weaknesses the threat model
+already listed, and gave its two lowest scores to identity governance and to
+governance, risk and compliance. Declaring a gap is not closing it. Four of the
+five were small enough to close, and the governance criticism was fair.
+
+| Gap, as it was | Now |
+|---|---|
+| Any registered client could ask for a token for any configured resource | `may_request_audiences` per client; `require_audience_entitlements` for a deployment that wants allow-lists throughout. A refusal looks like an unknown resource |
+| A client allowed to introspect could introspect everything | `may_introspect_audiences`: the tokens addressed to the resources named, for introspection and evidence export, not revocation. The global flag stays for compatibility and is reported by the review |
+| A first-hop assertion could be spent on any token its delegator held | A delegator may name the token (`dlg.token_jti`), and a deployment may require it. [ADR 0012](../adr/0012-assertion-names-token-and-destination.md) |
+| A delegator could not say where its authority might be taken | It may (`dlg.resource`). Same ADR |
+| A registration never ended, and nothing said who answered for it | `owner`, `purpose`, `approved_by`, `valid_until`; owner and approver may not be the same party; a registration stops on its date, checked on every request; `python -m sts.review` prints the registry as an access review. [ADR 0013](../adr/0013-who-answers-for-a-client.md), [governance.md](../governance.md) |
+| Nothing related the project to a control framework | [control-mapping.md](../control-mapping.md), which keeps "supports a control" apart from "is a control", and claims no compliance |
+
+Two things were learned on the way.
+
+**An empty list and an absent list are different statements.** The first
+version of the audience lists treated both as "any", as `may_target_audiences`
+always had. The access review then reported every service as able to request a
+token for any resource, and there was no way to write "this one never asks for
+a token of its own" short of the deployment-wide switch. Absent now means
+nobody decided; written means decided, and empty means none. It was the review
+tool, run on the project's own example file, that showed this.
+
+**A stronger mechanism changed what the demo could demonstrate.** Once the demo's
+delegators named their destinations, rewriting a record's audience by hand
+stopped passing without the token: the delegator's own signature caught it. The
+step that showed "passes without the token, fails with it" had to move to a
+field no delegator signs, the expiry. Both are now in the demo, one after the
+other.
+
+Not attempted, and still the two largest gaps: **sender-constrained tokens**
+(DPoP) and **durable state**. Each is a phase of work in its own right and
+neither is something to add in the margin of a review.
+
+### What the adversarial review of this round found
+
+No way to obtain a token outside a limit in strict mode, to tell "not entitled"
+from "no such resource" on the wire, to read another audience's token, or to
+spend an assertion on a token it did not name. It did find these, and each was
+reproduced before it was changed.
+
+| Found | Cause | Now |
+|---|---|---|
+| **A client held to one resource reached any other in two requests**: ask for the one it may have, sign a hop to itself, exchange its own token for anything | The request limit was applied to requests and not to the other way of getting a token of one's own. The threat model said such an exchange "gains nothing it could not request directly", which this change had just made false | The request limit applies to an exchange of one's own token |
+| **`dlg.resource` limited one hop and no further.** The next delegator said nothing, and the authority went on to a resource the first had never named | The set was checked once, stored on the assertion, and never read again. Scope and depth are carried down a chain; this was not | Carried on the token and intersected at every hop, in the server and in the verifier. A delegator names everywhere its authority may *ever* go |
+| **The verifier ignored `valid_until`.** With the registry as anchor, a client marked inactive was not trusted and a client years past its end date was | The date was new and only the server learned it | The verifier, given the registry, refuses a hop that involves a client after its end date |
+| **A chain went on growing after the identity it acted for had ended**, and with hop proofs switched off nobody's status was consulted at all. ADR 0013 said the opposite | Only the *delegator* of each hop was checked | An exchange is refused when the chain's subject, or the holder of the token, is not usable |
+| A client name, an audience or a client id with a line break in it printed as a forged block in the access review | The governance fields were validated as one printable line; the older fields were not | All of them are, and the report escapes what it prints regardless |
+| `"serves_audiences": null` had always loaded and stopped loading; `"may_target_audiences": []` changed meaning with no note for someone upgrading | The first was an accident of the rewrite. The second was deliberate and under-announced | `null` is absent again; operating.md has an upgrade note |
+| The audit log gave one reason, `invalid_target`, for an unknown resource, a resource the client may not have, and two parameters that disagree; a list with a typing mistake in it refused everything with no sign of why | The wire answer has to be uniform. The log did not | Four distinct reasons in the log, and a warning at start-up for a list naming a resource the server does not serve |
+| The metadata could say a token binding was required while an exchange with no assertion at all went through | Two settings that contradict each other were both accepted | Refused at start-up |
+| An access review could not come out clean for a resource server that only receives tokens, so a pipeline using it as a gate pushed towards *more* privilege | A finding that mistook "serves a resource" for "must be able to call onward" | Removed. Placeholders (`-`, `n/a`) and an end date decades away are reported instead |
+| The review tool exited 1, the status for "there are findings", on a file it could not decode | Exceptions the loader did not expect | Unreadable is always 2 |
+| A client or a field written twice in the registry loaded, the second silently replacing the first | The JSON parser's default | Refused |
+| Owner and approver differing only by a double space, full-width letters or the encoding of an accent passed as two parties | Compared after case-folding only | Compared after normalisation. A look-alike from another alphabet still passes, and a test pins that as the boundary |
+| `valid_until: "2027-06-30"` stopped working as 30 June began | A date was read as midnight at its start | A bare date is the whole of that day |
+| Several statements in the new documents were stale within hours of being written: a roadmap item already done, three documents still naming only the old introspection flag, a claim about the review tool that is untrue under one setting | Written before the code settled | Corrected |
+
+Two of these are the lesson of review 0006 again, in a new place. A limit was
+added in one place and not in the other way of reaching the same thing: the
+request limit and the exchange of one's own token. And a rule that narrows down
+a chain was added without being carried down the chain. Scope, depth and now
+destination are the three things a delegator bounds, and the third was
+implemented as if it were a property of one hop.
+
+Checked after this round: `check.ps1` green with 969 tests passing (566 unit,
+389 negative, 14 interoperability; the 21 Keycloak comparisons run in CI).
+`tools/mutate.py` over all five targets: 156 mutations, 146 killed, 10
+equivalent, none surviving. The whole list was run once and left four
+survivors, each a check with no test that only it could fail; four tests were
+added and those four mutations run again by themselves. CI runs the list from
+the top. Both demos, and the reviewer's own scripts for the findings above.
+
 ## Still open
 
 1. **No independent review of the mechanism.** Every review in this directory
@@ -140,8 +216,9 @@ equivalent; and both demos.
    the IETF drafts it borrows from, and nobody outside has tried to break it.
    That is the next thing worth having, and it is not something more tests can
    stand in for.
-2. **The first-hop assertion is not bound to one root token**, and the delegator
-   cannot name a target audience.
+2. **Naming the token and the destination is the delegator's option.** A chain
+   whose assertions use neither has the gaps it had; a deployment can require
+   the first and not the second.
 3. **Records without a token are still the server's word**, and revocation is
    signed by nobody. A signed export would cover the first.
 4. **The verifier does not re-check who may exchange** (`serves_audiences`,
@@ -151,10 +228,11 @@ equivalent; and both demos.
    published. Nothing in the project does it.
 6. Bearer tokens; no persistence; one process; no lock file or dependency
    audit. Unchanged from review 0006.
-7. **Identity governance is out of scope, and a reader looking for it will not
-   find it.** The registry has no owner or purpose recorded for a client, no
-   lifecycle beyond `active`, no access review, no separation of duties between
-   who registers a client and who approves its scopes, and no federation. Nothing
-   here is mapped to a control framework. The project shows how a delegation can
-   be proven; it does not show how an organisation would govern the identities
-   doing the delegating.
+7. **Identity governance beyond the registry.** The registry now records an
+   owner, a purpose, an approver and an end date, and can be reviewed. There is
+   still no directory behind those names, no joiner-mover-leaver process, no
+   entitlement catalogue, no certification campaign and no federation, and the
+   limits on what a client may reach are opt-in. [governance.md](../governance.md)
+   says where the line is.
+8. **No operator-side revocation and no registry reload.** Ending an identity
+   early still means a restart, which loses the evidence about it.

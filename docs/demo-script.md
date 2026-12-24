@@ -24,7 +24,8 @@ top to bottom; it is numbered to match.
 | 2:40 | Steps 7–8 | "The server exports the evidence for this chain: the records and the signed statements. No tokens are in it. The backend keeps the token it was given, and the auditor keeps a copy of the server's public keys. Then the server is **stopped**. The rest happens without it." |
 | 3:05 | Step 9 | "A different program, using a different JWT library, checks every signature against the public keys in the registry file — which the auditor brings; the keys inside the bundle are ignored. Every hop is signed by the party that had to authorise it. Then it checks the newest token: signed by the server, and naming this exact chain. And it says plainly what it is still *not* vouching for." |
 | 3:50 | Step 10 | "Now the same evidence with one statement edited to grant write access. It fails, and names the hop. The signature no longer matches, and nobody without that client's private key can make it match." |
-| 4:15 | Step 11 | "A subtler edit: no signature is touched, only the server's record of where the last token could be used. On its own that passes, because no delegator signed the audience. Checked against the token the server signed, it fails, and says which claim differs." |
+| 4:10 | Step 11 | "A subtler edit: no signature is touched, only the server's record of where the last token could be used. It still fails, because when the frontend delegated it also signed *where* its authority could be taken." |
+| 4:25 | Step 12 | "And one nobody delegating could have signed: when the token expired. On its own that passes. Checked against the token the server signed, it fails, and says which claim differs." |
 | 4:40 | — | "Limits, so nobody is misled: these are bearer tokens, the keys live in memory, and the signed statement is my own format, not a standard. Each of those is written down in the threat model, with the test that pins it." |
 
 ## If someone asks

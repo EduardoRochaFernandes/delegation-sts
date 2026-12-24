@@ -20,7 +20,10 @@ with `private_key_jwt` like every other endpoint.
 
 **Who may ask** is the rule introspection already uses, so there is one rule to
 reason about and to audit: the client the token was issued to, or a client the
-registry flags `may_introspect`.
+registry flags `may_introspect`. (Since [ADR 0013](0013-who-answers-for-a-client.md),
+also a client whose `may_introspect_audiences` names the resource the token is
+addressed to. A bundle is the whole chain, so such a reader sees the earlier
+records as well.)
 
 **A refusal says nothing.** A caller who is not entitled gets exactly the
 response given for a token that does not exist — same status, same body — so the
