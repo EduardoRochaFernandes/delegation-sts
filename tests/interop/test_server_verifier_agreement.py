@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import base64
 import time
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -48,6 +48,12 @@ DEVIATIONS: dict[str, tuple[dict[str, Any], dict[str, Any], dict[str, Any], bool
     "a typ in capitals": ({"typ": "DLG+JWT"}, {}, {}, True),
     "the typ of an access token": ({"typ": "at+jwt"}, {}, {}, False),
     "a typ of another tree": ({"typ": "text/dlg+jwt"}, {}, {}, False),
+    "a typ with the prefix twice": (
+        {"typ": "application/application/dlg+jwt"},
+        {},
+        {},
+        False,
+    ),
     "an empty crit": ({"crit": []}, {}, {}, False),
     "a crit naming kid": ({"crit": ["kid"]}, {}, {}, False),
     "a crit naming typ": ({"crit": ["typ"]}, {}, {}, False),
@@ -289,6 +295,28 @@ def test_a_clock_that_was_set_back_does_not_spoil_the_evidence(monkeypatch) -> N
     assert response.status_code == 200, response.text
     verdict = _audit(WORLD, "frontend", response.json()["access_token"], _registry_document(WORLD))
     assert verdict.ok, verdict.failures
+
+
+def test_a_clock_set_far_back_does_not_get_a_hop_nobody_can_verify(monkeypatch) -> None:
+    """The delegator signs by the corrected clock, and the token is still dated by
+    the fast one: at the moment the hop would be recorded, the assertion is over.
+    Judged by the corrected clock alone it was issued, and failed every audit."""
+    behind = timedelta(seconds=200)
+    assert behind > timedelta(seconds=WORLD.settings.clock_skew_seconds + 60)
+    root = WORLD.token("agent")
+    corrected = datetime.now(UTC) - behind
+    hop = WORLD.sign("agent", to="frontend", token=root, now=corrected, lifetime_seconds=60)
+
+    class SetBack(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) - behind
+
+    monkeypatch.setattr("sts.app.datetime", SetBack)
+    response = WORLD.exchange("frontend", root, hop, R2)
+    monkeypatch.undo()
+
+    assert response.status_code == 400, response.text
 
 
 @pytest.mark.parametrize("alg", ["ES256", "RS256"])

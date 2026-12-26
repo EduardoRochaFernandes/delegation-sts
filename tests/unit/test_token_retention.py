@@ -3,12 +3,15 @@
 An outside audit filled one client's quota and found another client's evidence
 gone: the store let the client that started a chain push out the record at its
 root, and the bundle for the rest of it then failed. Assertions were in a second
-store with no quota at all. ``docs/adr/0015-evidence-is-part-of-the-token.md`` is
-the rule these tests hold the store to.
+store with no quota at all. A second look found that the *last* client of a chain
+could still do it to the hop it held itself.
+``docs/adr/0015-evidence-is-part-of-the-token.md`` is the rule these tests hold
+the store to.
 """
 
 from __future__ import annotations
 
+import logging
 import time
 from datetime import UTC, datetime, timedelta
 
@@ -28,7 +31,13 @@ def _at(seconds: float) -> datetime:
 
 
 def _token(
-    jti: str, client: str, *, issued: float = 0, life: float = 300, parent: str | None = None
+    jti: str,
+    client: str,
+    *,
+    issued: float = 0,
+    life: float = 300,
+    parent: str | None = None,
+    by: str = "whoever-held-the-parent",
 ) -> IssuedToken:
     return IssuedToken(
         jti=jti,
@@ -41,7 +50,7 @@ def _token(
         parent_jti=parent,
         chain_hash=f"hash-of-{jti}" if parent else None,
         assertion=f"assertion-of-{jti}" if parent else None,
-        delegator=parent,
+        delegator=by if parent else None,
     )
 
 
@@ -76,16 +85,131 @@ def test_a_delegated_token_does_not_use_up_its_delegators_quota_for_ever() -> No
     assert store.get("root-1") is not None
 
 
-def test_a_client_at_its_quota_gives_up_its_own_newest_hop_and_not_the_chain_behind_it() -> None:
-    store = TokenStore(max_tokens=100, max_tokens_per_client=1)
+def test_the_last_client_of_a_chain_cannot_erase_its_own_hop_by_asking_for_tokens() -> None:
+    """Nothing depends on the newest record of a chain, and its holder is the
+    client whose conduct it is evidence of."""
+    store = TokenStore(max_tokens=100, max_tokens_per_client=2)
     store.record(_token("root", "agent"))
     store.record(_token("hop", "frontend", parent="root"))
     store.record(_token("end", "backend", parent="hop"))
 
-    store.record(_token("other", "backend", issued=1000))
+    for number in range(20):
+        store.record(_token(f"later-{number}", "backend", issued=1000 + number * 400))
 
-    assert store.get("end") is None
-    assert [record.jti for record in chain_records(store, "hop")] == ["hop", "root"]
+    assert [record.jti for record in chain_records(store, "end")] == ["end", "hop", "root"]
+    assert len(store) == 5, "the chain, and two of the backend's own"
+
+
+def test_nor_by_signing_hops_to_itself() -> None:
+    """A client may exchange a fresh token of its own for another of its own. It
+    signs that hop itself, so it can make as many as it likes."""
+    store = TokenStore(max_tokens=100, max_tokens_per_client=2)
+    store.record(_token("root", "agent"))
+    store.record(_token("end", "backend", parent="root"))
+
+    for number in range(20):
+        now = 1000 + number * 400
+        store.record(_token(f"own-{number}", "backend", issued=now))
+        store.record(
+            _token(f"self-{number}", "backend", issued=now, parent=f"own-{number}", by="backend")
+        )
+
+    assert store.get("end") is not None
+    assert store.get("self-0") is None
+
+
+def test_an_expired_hop_gives_way_to_a_newer_one() -> None:
+    """There is a limit, or one client could fill the store and push out
+    everybody's. What goes is the hop, and not the chain behind it."""
+    store = TokenStore(max_tokens=100, max_tokens_per_client=2)
+    store.record(_token("root", "agent", life=5000))
+    store.record(_token("mid", "frontend", parent="root", life=5000))
+    store.record(_token("hop-0", "backend", parent="mid"))
+    store.record(_token("hop-1", "backend", parent="root", issued=1))
+    assert store.get("hop-0") is not None
+
+    store.record(_token("hop-2", "backend", parent="root", issued=1000))
+
+    assert store.get("hop-0") is None
+    assert store.get("hop-1") is not None
+    assert store.get("hop-2") is not None
+    assert [record.jti for record in chain_records(store, "mid")] == ["mid", "root"]
+
+
+def test_and_never_to_its_holders_own_requests_however_many_hops_it_holds() -> None:
+    """A review of the first attempt got two of these discarded: they were
+    counted only when the client next needed room, and it chose when that was."""
+    store = TokenStore(max_tokens=1000, max_tokens_per_client=3)
+    store.record(_token("root", "agent", life=50_000))
+    for number in range(8):
+        store.record(_token(f"hop-{number}", "frontend", parent="root", issued=number * 400))
+    held = [number for number in range(8) if store.get(f"hop-{number}") is not None]
+    assert held == [5, 6, 7], "its limit, and the newest"
+
+    for number in range(20):
+        store.record(_token(f"own-{number}", "frontend", issued=10_000 + number * 100))
+
+    assert [n for n in range(8) if store.get(f"hop-{n}") is not None] == held
+
+
+def test_nor_when_what_was_derived_from_them_is_gone() -> None:
+    """Two hops that others were derived from do not count among the holder's.
+    When they are free again it holds more than its limit, and still nothing goes
+    until it is handed another."""
+    store = TokenStore(max_tokens=100, max_tokens_per_client=1)
+    store.record(_token("root", "agent", life=50_000))
+    store.record(_token("hop-0", "frontend", parent="root"))
+    store.record(_token("end-0", "backend", parent="hop-0"))
+    store.record(_token("hop-1", "frontend", parent="root", issued=1000))
+    store.record(_token("end-1", "backend", parent="hop-1", issued=1000))
+    assert store.get("end-0") is None
+    assert store.get("hop-0") is not None
+
+    for number in range(5):
+        store.record(_token(f"own-{number}", "frontend", issued=2000 + number * 400))
+    assert store.get("hop-0") is not None
+    store.record(_token("end-2", "backend", parent="root", issued=5000))
+    store.record(_token("own", "frontend", issued=5000))
+    assert store.get("hop-0") is not None
+    assert store.get("hop-1") is not None
+
+    store.record(_token("hop-2", "frontend", parent="root", issued=6000))
+    assert store.get("hop-0") is None
+    assert store.get("hop-1") is None
+
+
+def test_an_expired_hop_something_is_derived_from_again_is_kept_with_it() -> None:
+    """Expired by a clock that ran fast, and live again once it was corrected."""
+    store = TokenStore(max_tokens=100, max_tokens_per_client=1)
+    store.record(_token("root", "agent"))
+    store.record(_token("hop", "frontend", parent="root"))
+    store.record(_token("early", "frontend", issued=1000, life=10))
+    assert store.count_for("frontend") == 1
+
+    store.record(_token("end", "backend", issued=100, life=200, parent="hop"))
+    for number in range(3):
+        now = 2000 + 1000 * number
+        store.record(_token(f"root-{number}", "agent", issued=now))
+        store.record(_token(f"more-{number}", "frontend", issued=now, parent=f"root-{number}"))
+
+    assert [record.jti for record in chain_records(store, "end")] == ["end", "hop", "root"]
+    assert store.count_for("frontend") == 1
+    assert store.get("early") is None, "the hop was taken off the count a second time"
+
+
+def test_a_hop_that_is_free_again_does_not_stand_in_its_holders_way() -> None:
+    """The frontend gives up what it had made of the hop for itself. The hop
+    counts again, has expired, and is not a reason to refuse the request."""
+    store = TokenStore(max_tokens=100, max_tokens_per_client=2)
+    store.record(_token("root", "agent"))
+    store.record(_token("hop", "frontend", parent="root"))
+    store.record(_token("self", "frontend", parent="hop", by="frontend"))
+    store.record(_token("live-1", "frontend", issued=1000))
+
+    store.record(_token("live-2", "frontend", issued=1000))
+
+    assert store.get("self") is None
+    assert store.get("hop") is not None
 
 
 def test_an_ancestor_counts_again_once_nothing_is_derived_from_it() -> None:
@@ -95,7 +219,8 @@ def test_an_ancestor_counts_again_once_nothing_is_derived_from_it() -> None:
     store.record(_token("agent-2", "agent", issued=1000))
     assert store.count_for("agent") == 1
 
-    store.record(_token("frontend-2", "frontend", issued=1000))
+    store.record(_token("other", "x", issued=1000, life=5000))
+    store.record(_token("hop-2", "frontend", issued=1000, parent="other"))
     assert store.get("hop") is None
     assert store.count_for("agent") == 2, "the root is the agent's again"
 
@@ -182,13 +307,114 @@ def test_a_record_that_is_refused_changes_nothing() -> None:
 
 
 def test_the_hops_counted_are_the_ones_recorded() -> None:
-    store = TokenStore(max_tokens=100, max_tokens_per_client=1)
+    store = TokenStore(max_tokens=3)
     store.record(_token("root", "agent"))
     store.record(_token("hop", "frontend", parent="root"))
     assert store.recorded_hops == 1
 
-    store.record(_token("own", "frontend", issued=1000))
+    store.record(_token("a", "x", issued=1000))
+    store.record(_token("b", "y", issued=1000))
+    assert store.get("hop") is None
     assert store.recorded_hops == 0
+
+
+def test_a_full_store_gives_up_every_expired_token_before_any_hop() -> None:
+    """A token nobody delegated, once expired, proves nothing. The hop is the
+    oldest thing in the store here, and still not the first to go."""
+    store = TokenStore(max_tokens=4)
+    store.record(_token("root", "agent"))
+    store.record(_token("hop", "frontend", parent="root"))
+    store.record(_token("a", "x", issued=100))
+    store.record(_token("b", "y", issued=101))
+
+    store.record(_token("c", "z", issued=1000))
+    store.record(_token("d", "z", issued=1000))
+
+    assert store.get("a") is None
+    assert store.get("b") is None
+    assert store.get("hop") is not None
+
+
+def test_a_full_store_does_not_give_up_somebody_elses_hop_for_one_that_costs_its_holder() -> None:
+    """The backend is at its limit and loses its oldest whatever happens. The
+    frontend's, older still, went as well."""
+    store = TokenStore(max_tokens=4, max_tokens_per_client=1)
+    store.record(_token("root", "agent", life=5000))
+    store.record(_token("theirs", "frontend", parent="root", issued=1))
+    store.record(_token("mine", "backend", parent="root", issued=2))
+    store.record(_token("live", "x", issued=1000))
+
+    store.record(_token("new", "backend", parent="root", issued=1000))
+
+    assert store.get("theirs") is not None
+    assert store.get("mine") is None
+    assert len(store) == 4
+
+
+# --- and says so ------------------------------------------------------------------
+
+
+def _said(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if "evidence_discarded" in r.getMessage()]
+
+
+def test_a_hop_that_is_discarded_is_named_in_the_audit_log(caplog) -> None:
+    """After that the log is all there is: who had signed it, who held it, and
+    whose request took its place. Tokens nobody delegated are not mentioned."""
+    caplog.set_level(logging.INFO, logger="sts.audit")
+    store = TokenStore(max_tokens=4, max_tokens_per_client=1)
+    store.record(_token("root", "agent", life=5000))
+    store.record(_token("hop-1", "frontend", parent="root", by="agent"))
+    assert _said(caplog) == []
+    store.record(_token("hop-2", "frontend", parent="root", by="agent", issued=1000))
+    assert _said(caplog) == [
+        "evidence_discarded jti=hop-1 chain_hash=hash-of-hop-1 delegator=agent "
+        "client_id=frontend reason=newer_hops for_client=frontend"
+    ]
+
+    caplog.clear()
+    store.record(_token("a", "x", issued=2000, life=10))
+    store.record(_token("b", "y", issued=2000))
+    store.record(_token("b2", "w", issued=2020))
+    assert store.get("a") is None
+    assert _said(caplog) == []
+    store.record(_token("c", "z", issued=2020))
+    assert _said(caplog) == [
+        "evidence_discarded jti=hop-2 chain_hash=hash-of-hop-2 delegator=agent "
+        "client_id=frontend reason=store_full for_client=z"
+    ]
+
+
+def test_a_hop_a_client_signed_to_itself_is_named_as_well(caplog) -> None:
+    caplog.set_level(logging.INFO, logger="sts.audit")
+    store = TokenStore(max_tokens=100, max_tokens_per_client=2)
+    store.record(_token("root", "agent"))
+    store.record(_token("self", "agent", parent="root", by="agent"))
+    store.record(_token("live", "agent", issued=1000))
+    store.record(_token("live-2", "agent", issued=1000))
+
+    assert store.get("self") is None
+    assert _said(caplog) == [
+        "evidence_discarded jti=self chain_hash=hash-of-self delegator=agent "
+        "client_id=agent reason=client_quota for_client=agent"
+    ]
+
+
+def test_a_hop_given_up_for_a_request_that_is_then_refused_is_named_too(caplog) -> None:
+    caplog.set_level(logging.INFO, logger="sts.audit")
+    store = TokenStore(max_tokens=3)
+    store.record(_token("root", "agent", life=5000))
+    store.record(_token("hop", "frontend", parent="root"))
+    store.record(_token("live", "x", life=5000))
+
+    with pytest.raises(TokenStoreFull, match="no longer recorded"):
+        store.record(_token("orphan", "y", issued=1000, parent="never-was"))
+    assert store.get("hop") is None
+    assert len(_said(caplog)) == 1
+
+    # Once each: the next request does not say it again.
+    store.record(_token("next", "y", issued=1000))
+    assert len(_said(caplog)) == 1
 
 
 def test_a_chain_that_does_not_reach_its_root_is_said_to_be_incomplete() -> None:
@@ -225,8 +451,14 @@ def test_no_sequence_of_requests_breaks_a_chain_or_a_count(limits, steps) -> Non
         if parent is not None:
             life = min(life, (parent.expires_at - _at(now)).total_seconds())
         token = _token(
-            str(number), client, issued=now, life=life, parent=parent.jti if parent else None
+            str(number),
+            client,
+            issued=now,
+            life=life,
+            parent=parent.jti if parent else None,
+            by=parent.client_id if parent else "",
         )
+        before = [t for t in accepted if store.get(t.jti) is not None]
         try:
             store.record(token)
         except TokenStoreFull:
@@ -244,8 +476,16 @@ def test_no_sequence_of_requests_breaks_a_chain_or_a_count(limits, steps) -> Non
         parents = {t.parent_jti for t in held}
         for name in "abc":
             own = [t for t in held if t.client_id == name]
+            ends = [t for t in own if t.signed_by_another and t.jti not in parents]
+            expired = [t for t in ends if t.expires_at <= _at(now)]
             must = [t for t in own if t.expires_at > _at(now) or t.jti not in parents]
-            assert len(must) <= store.count_for(name) <= len(own)
+            assert len(must) - len(expired) <= store.count_for(name) <= len(own)
+            handed_a_hop = token in held and token.signed_by_another and token.client_id == name
+            if handed_a_hop:
+                assert len(ends) <= limits[1], "more hops than are allowed for"
+            lost = [t for t in before if t.client_id == name and t not in held]
+            if len(before) < limits[0] and any(t.signed_by_another for t in lost):
+                assert handed_a_hop, "a hop went for something other than a newer hop"
         assert store.recorded_hops == sum(t.assertion is not None for t in held)
 
 

@@ -191,6 +191,7 @@ def _verify(
         ],
         capture_output=True,
         text=True,
+        errors="replace",
         check=False,
         timeout=60,
     )

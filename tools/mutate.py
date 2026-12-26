@@ -79,6 +79,20 @@ SCOPES = "sts/scopes.py"
 MUTATIONS: dict[str, list[Mutation]] = {
     "verifier": [
         Mutation(
+            "a-clients-key-is-known-from-the-bundle-too",
+            VERIFIER,
+            "        if numbers is not None:\n            owners.setdefault(numbers, client_id)",
+            "        if False:\n            owners.setdefault(numbers, client_id)",
+        ),
+        Mutation(
+            "typ-prefix-is-taken-off-once",
+            VERIFIER,
+            'prefix == "application" and rest and "/" not in rest',
+            'prefix == "application" and rest',
+            equivalent="what is left of a doubled prefix still has a slash in it, and neither "
+            "that nor the whole value is a type that is accepted",
+        ),
+        Mutation(
             "trust-anchor-required",
             VERIFIER,
             "    if not isinstance(trusted_keys, dict) or not trusted_keys:",
@@ -740,6 +754,12 @@ MUTATIONS: dict[str, list[Mutation]] = {
     ],
     "delegation": [
         Mutation(
+            "a-request-is-judged-no-earlier-than-its-token",
+            EXCHANGE,
+            "        now = not_before(subject, now)",
+            "        pass",
+        ),
+        Mutation(
             "dlg-typ",
             DELEGATION,
             '    if media_type(header.get("typ")) != DELEGATION_TYP:',
@@ -986,6 +1006,12 @@ MUTATIONS: dict[str, list[Mutation]] = {
         ),
     ],
     "evidence": [
+        Mutation(
+            "a-chain-cut-short-is-an-error-of-the-server",
+            APP,
+            "        except EvidenceIncomplete as exc:",
+            "        except ZeroDivisionError as exc:",
+        ),
         Mutation(
             "failed-issue-gives-the-assertion-back",
             APP,
@@ -1903,8 +1929,8 @@ MUTATIONS: dict[str, list[Mutation]] = {
         Mutation(
             "duplicate-jti",
             TOKENS,
-            "            if token.jti in self._tokens:",
-            "            if False:",
+            "        if token.jti in self._tokens:",
+            "        if False:",
         ),
         Mutation(
             "parent-missing-closed",
@@ -2022,16 +2048,14 @@ MUTATIONS: dict[str, list[Mutation]] = {
         Mutation(
             "an-ancestor-is-kept",
             TOKENS,
-            "        holding.ends.remove(record_.jti)\n"
-            "        holding.ancestors.add(record_.jti, record_.expires_at)\n"
-            "        self._ends.remove(record_.jti)",
-            "        holding.ancestors.add(record_.jti, record_.expires_at)",
+            "        holding = self._is_no_end_locked(record_)\n        # One",
+            "        holding = self._holdings[record_.client_id]\n        # One",
         ),
         Mutation(
             "an-expired-ancestor-stops-counting",
             TOKENS,
-            "            self._uncounted.add(jti)\n            holding.counted -= 1",
-            "            self._uncounted.add(jti)",
+            "            holding.counted -= 1\n        while (jti := holding.signed",
+            "            pass\n        while (jti := holding.signed",
         ),
         Mutation(
             "an-ancestor-counts-again-when-free",
@@ -2048,7 +2072,7 @@ MUTATIONS: dict[str, list[Mutation]] = {
         Mutation(
             "per-client-quota",
             TOKENS,
-            "        if holding is None or holding.counted < self._max_per_client:",
+            "        if holding is None:",
             "        if True:",
         ),
         Mutation(
@@ -2060,8 +2084,8 @@ MUTATIONS: dict[str, list[Mutation]] = {
         Mutation(
             "own-room-comes-from-own-records",
             TOKENS,
-            "            if (jti := holding.ends.pop_expired(now)) is None:",
-            "            if (jti := self._ends.pop_expired(now)) is None:",
+            "            if (jti := holding.own.pop_expired(now)) is None:",
+            "            if (jti := self._own.pop_expired(now)) is None:",
         ),
         Mutation(
             "own-room-is-looked-for-again",
@@ -2084,8 +2108,101 @@ MUTATIONS: dict[str, list[Mutation]] = {
         Mutation(
             "parent-has-to-be-recorded",
             TOKENS,
-            "                if parent is None:\n                    raise",
-            "                if False:\n                    raise",
+            "            if parent is None:\n                raise",
+            "            if False:\n                raise",
+        ),
+        Mutation(
+            "a-hop-is-not-only-its-holders",
+            TOKENS,
+            "        if record_.signed_by_another:",
+            "        if False:",
+        ),
+        Mutation(
+            "a-hop-signed-to-oneself-is-ones-own",
+            TOKENS,
+            "self.assertion is not None and self.delegator != self.client_id",
+            "self.assertion is not None",
+        ),
+        Mutation(
+            "expired-hops-have-a-limit",
+            TOKENS,
+            "        while len(holding.signed) + len(holding.evidence) + coming "
+            "> self._max_per_client:",
+            "        while False:",
+        ),
+        Mutation(
+            "an-expired-hop-stops-counting",
+            TOKENS,
+            "            holding.counted -= 1\n            holding.evidence.add(",
+            "            holding.evidence.add(",
+        ),
+        Mutation(
+            "a-hop-that-stopped-counting-is-not-taken-off-again",
+            TOKENS,
+            "        if jti in self._uncounted:\n",
+            "        if False:\n",
+        ),
+        Mutation(
+            "an-expired-hop-that-gets-a-child-stops-counting-once",
+            TOKENS,
+            "        if record_.jti not in self._uncounted:",
+            "        if True:",
+        ),
+        Mutation(
+            "a-client-with-only-evidence-is-remembered",
+            TOKENS,
+            " and not len(holding.evidence):",
+            ":",
+        ),
+        Mutation(
+            "a-full-store-gives-up-hops-last",
+            TOKENS,
+            "            jti = self._own.pop_expired(now)\n"
+            "            if jti is None:\n"
+            "                jti = self._signed.pop_expired(now)\n",
+            "            jti = self._signed.pop_expired(now)\n"
+            "            if jti is None:\n"
+            "                jti = self._own.pop_expired(now)\n",
+        ),
+        Mutation(
+            "what-stops-counting-is-looked-for-again",
+            TOKENS,
+            "        while holding.counted >= self._max_per_client:\n"
+            "            self._stop_counting_locked(holding, now)\n",
+            "        if holding.counted >= self._max_per_client:\n"
+            "            self._stop_counting_locked(holding, now)\n"
+            "        while holding.counted >= self._max_per_client:\n",
+        ),
+        Mutation(
+            "a-holders-own-request-displaces-no-hop",
+            TOKENS,
+            "        if token.signed_by_another:\n            self._make_place",
+            "        if True:\n            self._make_place",
+        ),
+        Mutation(
+            "a-hop-that-costs-its-holder-one-costs-nobody-else",
+            TOKENS,
+            "            if len(self._tokens) >= self._max and token.signed_by_another "
+            "and holding:",
+            "            if False:",
+        ),
+        Mutation(
+            "a-discarded-hop-is-logged",
+            TOKENS,
+            "            self._discarded.append((record_, reason))",
+            "            pass",
+        ),
+        Mutation(
+            "a-discarded-hop-is-logged-once",
+            TOKENS,
+            "                    discarded, self._discarded = self._discarded, []",
+            "                    discarded = list(self._discarded)",
+        ),
+        Mutation(
+            "a-released-jti-is-forgotten-everywhere",
+            "sts/replay.py",
+            "                self._expiring.remove((client_id, jti))\n",
+            "",
         ),
         Mutation(
             "removed-keys-leave-the-heap",
@@ -2336,7 +2453,10 @@ def _pytest(workdir: Path, tests: list[str]) -> subprocess.CompletedProcess[str]
             ],
             cwd=workdir,
             capture_output=True,
-            text=True,
+            # Not the console's code page, which on Windows cannot read every
+            # byte: the output was then None, and the tool stopped there.
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=RUN_TIMEOUT_SECONDS,
         )

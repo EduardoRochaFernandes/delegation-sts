@@ -701,6 +701,7 @@ def test_importing_the_app_module_reads_no_configuration_and_builds_nothing() ->
         env=env,
         capture_output=True,
         text=True,
+        errors="replace",
         check=False,
         timeout=60,
     )

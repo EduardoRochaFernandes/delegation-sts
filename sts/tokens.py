@@ -20,11 +20,14 @@ It is also the evidence store. The signed assertion behind a hop is part of the
 record of the token that hop produced, and a record is never discarded while a
 token derived from it is still recorded. Evidence therefore leaves from the
 newest end of a chain, one whole hop at a time, and what is left always reaches
-the root (ADR 0015).
+the root. A client cannot discard a hop that another client signed by asking for
+tokens of its own, and every hop that is discarded is named in the audit log
+(ADR 0015).
 """
 
 from __future__ import annotations
 
+import logging
 import threading
 import uuid
 from dataclasses import dataclass, field, replace
@@ -39,6 +42,8 @@ from .errors import InvalidScope, InvalidSubjectToken, InvalidTarget, Temporaril
 from .expiry import ExpiryQueue
 from .keystore import KeyStore
 from .scopes import split_scope
+
+audit = logging.getLogger("sts.audit")
 
 #: RFC 9068 §2.1: the media type that distinguishes an access token from any
 #: other JWT. Phase 1b refuses this value in a *client assertion* for exactly
@@ -96,15 +101,31 @@ class IssuedToken:
     def is_active_at(self, now: datetime) -> bool:
         return self.revoked_at is None and self.expires_at > now
 
+    @property
+    def signed_by_another(self) -> bool:
+        """Whether this is evidence that another client handed authority to the
+        one holding it, and so not only the holder's to give up."""
+        return self.assertion is not None and self.delegator != self.client_id
+
 
 @dataclass
 class _Holding:
-    """One client's records, as far as its quota is concerned."""
+    """One client's records, as far as its quota is concerned.
+
+    A record is in one of these queues, or in none if it is an expired ancestor.
+    """
 
     #: Records that count against the quota.
     counted: int = 0
-    #: Records nothing was derived from: the ones that can be discarded.
-    ends: ExpiryQueue[str] = field(default_factory=ExpiryQueue)
+    #: Records nothing was derived from and no other client signed for: tokens
+    #: the client asked for itself. Once expired they prove nothing about
+    #: anybody else, and are the first to go.
+    own: ExpiryQueue[str] = field(default_factory=ExpiryQueue)
+    #: Hops another client signed, that nothing was derived from.
+    signed: ExpiryQueue[str] = field(default_factory=ExpiryQueue)
+    #: The same, expired, and no longer counted against the quota. These and
+    #: ``signed`` together have a limit of their own.
+    evidence: ExpiryQueue[str] = field(default_factory=ExpiryQueue)
     #: Records something still recorded was derived from. Once expired they are
     #: kept only as part of somebody's chain, and stop counting.
     ancestors: ExpiryQueue[str] = field(default_factory=ExpiryQueue)
@@ -114,9 +135,19 @@ class TokenStore:
     """Bounded, in-memory record of issued tokens, and the evidence behind them.
 
     **What is discarded, and when.** Nothing, while there is room. When a client
-    is at its quota, its own longest-expired record goes. When the whole store
-    is full, the longest-expired record of any client goes. A record that is not
-    expired is never discarded: the request is refused instead.
+    is at its quota, the longest-expired of the tokens it asked for itself goes.
+    When the whole store is full, the longest-expired such token of any client
+    goes, and a hop only when there is none. A record that is not expired is
+    never discarded: the request is refused instead.
+
+    **A hop another client signed is not discarded to make room for its holder's
+    own tokens.** The holder is the one whose conduct the hop is evidence of, and
+    could otherwise erase it by asking for tokens. Once expired, such hops stop
+    counting against the quota when the client needs the room. They cannot be
+    kept without a limit, or one client would fill the store and push out
+    everybody's: a client holds as many as its quota, besides the ones others
+    were derived from, and it is receiving one more, and nothing else, that
+    makes the longest-expired go.
 
     **A record with recorded descendants is not discarded.** It is part of their
     evidence, and they may belong to somebody else: whoever started a chain could
@@ -124,12 +155,15 @@ class TokenStore:
     full. Such a record stops counting against its own client's quota once it
     has expired, or a client that delegates a lot would fill its quota with
     records it cannot get rid of. It is held by the records derived from it,
-    which do count, against the clients that hold them. So what a client can
-    keep in here is its quota, plus the ancestors of what is in its quota.
+    which are limited, for the clients that hold them. So what a client can keep
+    in here is its quota, as many hops again, and the ancestors of both; and,
+    until it is next handed a hop, those of its hops that were ancestors until
+    other clients' records went.
 
     :param max_tokens: everything recorded, by all clients.
-    :param max_tokens_per_client: a client's unexpired records, and its expired
-        ones that nothing was derived from.
+    :param max_tokens_per_client: a client's unexpired records and its own
+        expired tokens; and, separately, the hops others signed for it that
+        nothing was derived from.
     """
 
     def __init__(
@@ -145,12 +179,16 @@ class TokenStore:
         self._max_per_client = min(max_tokens_per_client, max_tokens)
         self._tokens: dict[str, IssuedToken] = {}
         self._holdings: dict[str, _Holding] = {}
-        #: The same records as every client's ``ends``, across all clients.
-        self._ends: ExpiryQueue[str] = ExpiryQueue()
+        #: Every client's ``own``, and every client's ``signed`` and ``evidence``.
+        self._own: ExpiryQueue[str] = ExpiryQueue()
+        self._signed: ExpiryQueue[str] = ExpiryQueue()
         #: How many recorded tokens were derived directly from this one.
         self._children: dict[str, int] = {}
-        #: Expired ancestors, which no longer count against anybody's quota.
+        #: Expired ancestors and expired hops, which no longer count against
+        #: anybody's quota.
         self._uncounted: set[str] = set()
+        #: Hops discarded by the request in progress, and why.
+        self._discarded: list[tuple[IssuedToken, str]] = []
         self._hops = 0
         self._lock = threading.Lock()
 
@@ -183,89 +221,164 @@ class TokenStore:
         """Nothing recorded is derived from this one any more, or yet."""
         holding = self._holdings.setdefault(record_.client_id, _Holding())
         holding.ancestors.remove(record_.jti)
-        holding.ends.add(record_.jti, record_.expires_at)
-        self._ends.add(record_.jti, record_.expires_at)
+        if record_.signed_by_another:
+            holding.signed.add(record_.jti, record_.expires_at)
+            self._signed.add(record_.jti, record_.expires_at)
+        else:
+            holding.own.add(record_.jti, record_.expires_at)
+            self._own.add(record_.jti, record_.expires_at)
         if record_.jti in self._uncounted:
             self._uncounted.discard(record_.jti)
             holding.counted += 1
 
-    def _became_an_ancestor_locked(self, record_: IssuedToken) -> None:
+    def _is_no_end_locked(self, record_: IssuedToken) -> _Holding:
+        """Take it out of every queue it could be discarded from."""
         holding = self._holdings[record_.client_id]
-        holding.ends.remove(record_.jti)
-        holding.ancestors.add(record_.jti, record_.expires_at)
-        self._ends.remove(record_.jti)
+        for queue in (holding.own, holding.signed, holding.evidence, self._own, self._signed):
+            queue.remove(record_.jti)
+        return holding
 
-    def _drop_locked(self, jti: str) -> None:
+    def _became_an_ancestor_locked(self, record_: IssuedToken) -> None:
+        holding = self._is_no_end_locked(record_)
+        # One that no longer counts was expired, by a clock that has been set
+        # back since. It is not to stop counting a second time.
+        if record_.jti not in self._uncounted:
+            holding.ancestors.add(record_.jti, record_.expires_at)
+
+    def _drop_locked(self, jti: str, reason: str) -> None:
         record_ = self._tokens.pop(jti)
-        holding = self._holdings[record_.client_id]
-        holding.ends.remove(jti)
-        self._ends.remove(jti)
-        holding.counted -= 1
-        self._hops -= record_.assertion is not None
+        holding = self._is_no_end_locked(record_)
+        if jti in self._uncounted:
+            self._uncounted.discard(jti)
+        else:
+            holding.counted -= 1
+        if record_.assertion is not None:
+            self._hops -= 1
+            self._discarded.append((record_, reason))
         parent = self._tokens.get(record_.parent_jti) if record_.parent_jti else None
         if parent is not None:
             self._children[parent.jti] -= 1
             if not self._children[parent.jti]:
                 del self._children[parent.jti]
                 self._became_an_end_locked(parent)
-        if not holding.counted and not len(holding.ancestors):
+        if not holding.counted and not len(holding.ancestors) and not len(holding.evidence):
             del self._holdings[record_.client_id]
 
-    def _make_room_locked(self, client_id: str, now: datetime) -> None:
+    def _make_room_locked(self, token: IssuedToken) -> None:
         """Discard as little as will let one more record in, or raise.
 
         The client's own first: what it gives up may be all the store needs.
         Then again after each record the whole store gives up, because that one
         may have been the last thing holding an ancestor of the client's, which
         counts against the client once more and can itself go.
+
+        A hop for a client that has as many as it may hold costs that client its
+        oldest in any case, so in a full store that one goes, and nobody else's.
         """
+        client_id, now = token.client_id, token.issued_at
         while True:
             self._make_room_in_quota_locked(client_id, now)
+            holding = self._holdings.get(client_id)
+            if len(self._tokens) >= self._max and token.signed_by_another and holding:
+                self._make_place_for_hops_locked(holding, now, coming=1)
             if len(self._tokens) < self._max:
                 return
-            if (jti := self._ends.pop_expired(now)) is None:
+            jti = self._own.pop_expired(now)
+            if jti is None:
+                jti = self._signed.pop_expired(now)
+            if jti is None:
                 raise TokenStoreFull(
                     f"token store holds {len(self._tokens)} unexpired tokens (limit {self._max})"
                 )
-            self._drop_locked(jti)
+            self._drop_locked(jti, "store_full")
 
     def _make_room_in_quota_locked(self, client_id: str, now: datetime) -> None:
         holding = self._holdings.get(client_id)
-        if holding is None or holding.counted < self._max_per_client:
+        if holding is None:
             return
-        while (jti := holding.ancestors.pop_expired(now)) is not None:
-            self._uncounted.add(jti)
-            holding.counted -= 1
         while holding.counted >= self._max_per_client:
-            if (jti := holding.ends.pop_expired(now)) is None:
+            self._stop_counting_locked(holding, now)
+            if holding.counted < self._max_per_client:
+                return
+            if (jti := holding.own.pop_expired(now)) is None:
                 raise TokenStoreFull(
                     f"client {client_id!r} holds {holding.counted} unexpired tokens "
                     f"(per-client limit {self._max_per_client})"
                 )
-            self._drop_locked(jti)
+            self._drop_locked(jti, "client_quota")
+
+    def _stop_counting_locked(self, holding: _Holding, now: datetime) -> None:
+        """Take out of a client's quota what has expired and is not only its own."""
+        while (jti := holding.ancestors.pop_expired(now)) is not None:
+            self._uncounted.add(jti)
+            holding.counted -= 1
+        while (jti := holding.signed.pop_expired(now)) is not None:
+            self._uncounted.add(jti)
+            holding.counted -= 1
+            holding.evidence.add(jti, self._tokens[jti].expires_at)
+
+    def _make_place_for_hops_locked(
+        self, holding: _Holding, now: datetime, *, coming: int = 0
+    ) -> None:
+        """Hold a client that is being handed a hop to its limit of them.
+
+        Here and not when it needs room for something else, or its own requests
+        would decide when the older ones go.
+        """
+        while len(holding.signed) + len(holding.evidence) + coming > self._max_per_client:
+            self._stop_counting_locked(holding, now)
+            if (jti := holding.evidence.pop_expired(now)) is None:
+                return
+            self._drop_locked(jti, "newer_hops")
 
     def record(self, token: IssuedToken) -> None:
-        with self._lock:
-            if token.jti in self._tokens:
-                raise TokenStoreFull(f"duplicate jti {token.jti!r}")
-            self._make_room_locked(token.client_id, token.issued_at)
-            parent = None
-            if token.parent_jti is not None:
-                parent = self._tokens.get(token.parent_jti)
-                if parent is None:
-                    raise TokenStoreFull(
-                        f"{token.jti!r} was derived from {token.parent_jti!r}, which is no "
-                        "longer recorded; its chain could not be shown to anybody"
-                    )
+        """Record a token, or raise :class:`TokenStoreFull`.
 
-            self._tokens[token.jti] = token
-            self._hops += token.assertion is not None
-            self._became_an_end_locked(token)
-            self._holdings[token.client_id].counted += 1
-            if parent is not None:
-                if parent.jti not in self._children:
-                    self._became_an_ancestor_locked(parent)
-                self._children[parent.jti] = self._children.get(parent.jti, 0) + 1
+        Whichever it is, the hops discarded on the way are written to the audit
+        log: after this, the log is all this server still says about them.
+        """
+        try:
+            with self._lock:
+                try:
+                    self._record_locked(token)
+                finally:
+                    discarded, self._discarded = self._discarded, []
+        finally:
+            for hop, reason in discarded:
+                audit.info(
+                    "evidence_discarded jti=%s chain_hash=%s delegator=%s client_id=%s "
+                    "reason=%s for_client=%s",
+                    hop.jti,
+                    hop.chain_hash,
+                    hop.delegator,
+                    hop.client_id,
+                    reason,
+                    token.client_id,
+                )
+
+    def _record_locked(self, token: IssuedToken) -> None:
+        if token.jti in self._tokens:
+            raise TokenStoreFull(f"duplicate jti {token.jti!r}")
+        self._make_room_locked(token)
+        parent = None
+        if token.parent_jti is not None:
+            parent = self._tokens.get(token.parent_jti)
+            if parent is None:
+                raise TokenStoreFull(
+                    f"{token.jti!r} was derived from {token.parent_jti!r}, which is no "
+                    "longer recorded; its chain could not be shown to anybody"
+                )
+
+        self._tokens[token.jti] = token
+        self._hops += token.assertion is not None
+        self._became_an_end_locked(token)
+        self._holdings[token.client_id].counted += 1
+        if parent is not None:
+            if parent.jti not in self._children:
+                self._became_an_ancestor_locked(parent)
+            self._children[parent.jti] = self._children.get(parent.jti, 0) + 1
+        if token.signed_by_another:
+            self._make_place_for_hops_locked(self._holdings[token.client_id], token.issued_at)
 
     def get(self, jti: str) -> IssuedToken | None:
         with self._lock:

@@ -305,3 +305,27 @@ def test_the_client_that_began_a_chain_cannot_erase_it_by_asking_for_tokens() ->
     bundle = world.evidence("frontend", hop.json()["access_token"])
     assert bundle.status_code == 200, bundle.text
     assert len(bundle.json()["hops"]) == 2
+
+
+def test_the_client_that_ends_a_chain_cannot_erase_its_hop_by_asking_for_tokens(caplog) -> None:
+    """The other end of the same chain, over HTTP. The resource the token is for
+    can still export the evidence, and it still verifies."""
+    caplog.set_level("INFO", logger="sts.audit")
+    world = World({"access_token_ttl_seconds": 2, "key_retirement_grace_seconds": 100})
+    world.tokens._max, world.tokens._max_per_client = 100, 5  # noqa: SLF001
+    root = world.token("agent")
+    hop = world.exchange("frontend", root, world.sign("agent", to="frontend", token=root), R2)
+    assert hop.status_code == 200, hop.text
+    time.sleep(2.1)
+
+    asked = 0
+    while asked < 12:
+        if world.request("frontend").status_code == 200:
+            asked += 1
+        else:
+            time.sleep(0.5)
+
+    bundle = world.evidence("frontend", hop.json()["access_token"])
+    assert bundle.status_code == 200, bundle.text
+    assert len(bundle.json()["hops"]) == 2
+    assert "evidence_discarded" not in caplog.text

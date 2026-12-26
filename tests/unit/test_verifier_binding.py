@@ -176,6 +176,36 @@ def test_a_chain_that_fails_is_never_reported_as_tied_to_the_service(chain) -> N
     assert result.bound is False
 
 
+def test_a_client_the_auditor_has_no_key_for_is_recognised_by_the_bundles(chain) -> None:
+    """Without a registry an auditor may hold only the delegators' keys. The key
+    of the last client is then known from the bundle alone, and it is the one
+    that would gain from signing the token itself."""
+    newest = chain["bundle"]["hops"][0]
+    last = chain["clients"][newest["client_id"]]
+    trusted = {name: keys for name, keys in chain["keys"].items() if name != last.client_id}
+    claims = claims_of(chain["tokens"][2])
+    forged = jose.encode(
+        {"alg": last.alg, "kid": last.kid, "typ": "at+jwt"}, claims, last.private_key
+    )
+
+    def verdict(token, server_keys):
+        return verify_bundle(
+            chain["bundle"],
+            trusted_keys=trusted,
+            expected_issuer=chain["settings"].issuer,
+            tokens=[token],
+            server_keys=server_keys,
+        )
+
+    assert verdict(chain["tokens"][2], chain["server_keys"]).bound is True
+
+    result = verdict(forged, chain["keys"][last.client_id])
+
+    assert result.ok is False
+    assert result.bound is False
+    assert f"is signed with a key that is also client {last.client_id!r}'s" in result.failures[0]
+
+
 @pytest.mark.parametrize(
     "where",
     [
@@ -479,7 +509,7 @@ def test_a_token_signed_with_the_public_key_as_a_secret_is_refused(chain) -> Non
 def test_only_an_access_token_counts(chain) -> None:
     """Signed by the service, with the right claims, and not an access token."""
     claims = claims_of(chain["tokens"][2])
-    for typ in ("JWT", "dlg+jwt", None):
+    for typ in ("JWT", "dlg+jwt", "application/application/at+jwt", None):
         other = _signed_by_the_service(chain, claims, typ=typ)
 
         result = _with_tokens(chain, other)

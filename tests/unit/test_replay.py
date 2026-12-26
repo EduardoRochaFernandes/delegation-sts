@@ -184,6 +184,18 @@ def test_a_reused_jti_is_tracked_once_when_its_client_is_at_its_quota() -> None:
     assert not cache.claim("a", "daily", _at(100), now=_at(30))
 
 
+def test_a_released_jti_is_forgotten_everywhere() -> None:
+    """The same mistake, next door: the purge would look for what is gone."""
+    cache = JtiCache(max_entries_per_client=2)
+    assert cache.claim("dlg:a", "hop", _at(10), now=_at(0), charge_to="b")
+    cache.release("dlg:a", "hop")
+    for jti in ("one", "two"):
+        assert cache.claim("b", jti, _at(10), now=_at(0))
+
+    assert cache.claim("b", "three", _at(100), now=_at(20))
+    assert len(cache) == 1
+
+
 def test_an_oversized_jti_is_rejected() -> None:
     cache = JtiCache()
     with pytest.raises(ValueError, match="exceeds"):

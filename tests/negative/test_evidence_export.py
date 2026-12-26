@@ -25,7 +25,9 @@ from sts.replay import JtiCache
 from sts.tokens import TokenStore
 from verifier.verify_chain import verify_bundle
 
+from ..chains import claims_of  # noqa: TID252
 from ..conftest import RESOURCE, SECOND_RESOURCE, THIRD_RESOURCE, RegisteredClient  # noqa: TID252
+from .test_entitlements import World
 
 pytestmark = pytest.mark.negative
 
@@ -313,3 +315,21 @@ def test_a_health_probe_does_not_discard_expired_records(proving_settings) -> No
 
     assert body["live_tokens"] == 0
     assert store.get("expired-but-still-evidence") is not None
+
+
+def test_a_chain_that_does_not_reach_its_root_is_not_exported(caplog) -> None:
+    """The store does not let one happen. A bundle cut short would look tampered
+    with, so if it ever did, the operator is told and the caller gets no bundle."""
+    world = World()
+    root = world.token("agent")
+    hop = world.exchange("frontend", root, world.sign("agent", to="frontend", token=root))
+    token = hop.json()["access_token"]
+    assert world.evidence("frontend", token).status_code == 200
+
+    del world.tokens._tokens[claims_of(root)["jti"]]  # noqa: SLF001
+    caplog.set_level("INFO", logger="sts.audit")
+    response = world.evidence("frontend", token)
+
+    assert (response.status_code, response.json()["error"]) == (500, "server_error")
+    assert "hops" not in response.json()
+    assert "evidence_incomplete" in caplog.text
