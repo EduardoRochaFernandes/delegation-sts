@@ -170,6 +170,55 @@ def test_the_lifetime_cap_is_enforced_to_the_second(world) -> None:
     ), "the test must actually exercise the cap"
 
 
+def test_a_token_is_not_dated_before_the_one_it_came_from(world) -> None:
+    """The clock was set back two seconds after the subject was issued."""
+    agent = RegisteredClient(client_id="agent")
+    registry = _registry(
+        agent=agent.registry_entry(allowed_scopes=["read"], max_delegation_depth=0)
+    )
+    _, subject = _issue(world, registry.get("agent"), ["read"])
+
+    _, derived = issue_exchanged_token(
+        settings=world["settings"],
+        keystore=world["keystore"],
+        store=world["store"],
+        subject=subject,
+        actor_client_id="frontend",
+        act_chain=build_act_chain("frontend", None),
+        scope=frozenset({"read"}),
+        audience=SECOND_RESOURCE,
+        now=subject.issued_at - timedelta(seconds=2),
+    )
+
+    assert derived.issued_at == subject.issued_at
+
+
+def test_nothing_is_issued_from_a_token_that_ends_while_the_request_is_served(world) -> None:
+    """The subject was live when it was looked up. A token that is over when it
+    is issued would still be recorded, and answered with 200."""
+    agent = RegisteredClient(client_id="agent")
+    registry = _registry(
+        agent=agent.registry_entry(allowed_scopes=["read"], max_delegation_depth=0)
+    )
+    _, subject = _issue(world, registry.get("agent"), ["read"])
+
+    with pytest.raises(OAuthError) as exc_info:
+        issue_exchanged_token(
+            settings=world["settings"],
+            keystore=world["keystore"],
+            store=world["store"],
+            subject=subject,
+            actor_client_id="frontend",
+            act_chain=build_act_chain("frontend", None),
+            scope=frozenset({"read"}),
+            audience=SECOND_RESOURCE,
+            now=subject.expires_at,
+        )
+
+    assert exc_info.value.error == "invalid_request"
+    assert len(world["store"]) == 1
+
+
 # --- guard 3: the own-token entitlement branch ---------------------------------
 
 

@@ -168,6 +168,22 @@ def test_per_client_quota_is_capped_by_the_global_limit() -> None:
     assert cache.max_entries_per_client == 2
 
 
+def test_a_reused_jti_is_tracked_once_when_its_client_is_at_its_quota() -> None:
+    """The old entry was forgotten in one place and not in the other, and the
+    purge that a full quota sets off then failed on it: a 500 for the caller."""
+    cache = JtiCache(max_entries_per_client=2)
+    assert cache.claim("a", "daily", _at(10), now=_at(0))
+    for jti in ("one", "two"):
+        assert cache.claim("b", jti, _at(100), now=_at(0))
+
+    # Still unique to `a`, and this time paid for by `b`, which has no room.
+    with pytest.raises(ReplayCacheFull):
+        cache.claim("a", "daily", _at(100), now=_at(20), charge_to="b")
+
+    assert cache.claim("a", "daily", _at(100), now=_at(20))
+    assert not cache.claim("a", "daily", _at(100), now=_at(30))
+
+
 def test_an_oversized_jti_is_rejected() -> None:
     cache = JtiCache()
     with pytest.raises(ValueError, match="exceeds"):

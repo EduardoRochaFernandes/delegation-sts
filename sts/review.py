@@ -180,6 +180,7 @@ def _describe(client: Client, now: datetime) -> dict[str, Any]:
             if client.may_introspect
             else sorted(client.may_introspect_audiences) or "its own tokens only"
         ),
+        "dpop": "required" if client.dpop_bound_access_tokens else "optional",
         "keys": [key.kid for key in client.jwks.keys],
     }
 
@@ -245,6 +246,7 @@ def _render(report: dict[str, Any]) -> str:
             ("may request", "may_request_audiences"),
             ("may target", "may_target_audiences"),
             ("may introspect", "may_introspect"),
+            ("DPoP", "dpop"),
             ("keys", "keys"),
         ):
             lines.append(f"    {label + ':':16}{shown(client[key])}")

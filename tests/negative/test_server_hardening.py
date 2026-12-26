@@ -18,7 +18,6 @@ from joserfc.jwk import RSAKey
 from sts.app import configure_logging, create_app
 from sts.clients import ClientRegistry, ClientRegistryError
 from sts.config import TOKEN_EXCHANGE_GRANT, Settings
-from sts.delegation import AssertionStore
 from sts.keystore import KeyStatus, KeyStore
 from sts.metadata import ACCESS_TOKEN_TYPE
 from sts.tokens import IssuedToken, TokenStore
@@ -123,7 +122,7 @@ def test_a_request_refused_for_another_reason_leaves_the_assertion_usable(broken
     assert replayed.status_code == 400, "single use must still hold once it has been accepted"
 
 
-def test_a_store_full_of_live_evidence_answers_503_and_spends_nothing(proving_settings) -> None:
+def test_a_store_full_of_live_tokens_answers_503_and_spends_nothing(proving_settings) -> None:
     """It used to escape as a bare, plain-text 500, after burning the assertion."""
     agent = RegisteredClient(client_id="agent")
     frontend = RegisteredClient(client_id="frontend")
@@ -137,9 +136,10 @@ def test_a_store_full_of_live_evidence_answers_503_and_spends_nothing(proving_se
             }
         }
     )
-    store = AssertionStore(max_entries=1)
+    # A root, a hop, and a second root: the second hop does not fit.
+    store = TokenStore(max_tokens=3)
     http = TestClient(
-        create_app(settings=proving_settings, registry=registry, assertion_store=store),
+        create_app(settings=proving_settings, registry=registry, token_store=store),
         raise_server_exceptions=False,
     )
     world = {"http": http, "settings": proving_settings}
@@ -162,7 +162,7 @@ def test_a_store_full_of_live_evidence_answers_503_and_spends_nothing(proving_se
     assert full.json()["error"] == "temporarily_unavailable"
     assert full.headers["retry-after"]
 
-    store._max = 2  # noqa: SLF001 - room appears, as it would once evidence expired
+    store._max = 4  # noqa: SLF001 - room appears, as it would once a token expired
     again = _exchange(world, frontend, second_root, second_proof, SECOND_RESOURCE)
     assert again.status_code == 200, "the refused request had already spent the assertion"
 
@@ -593,17 +593,29 @@ def test_a_body_of_another_content_type_is_refused(proving_settings) -> None:
     _oauth_refusal(response)
 
 
-def test_too_many_parameters_are_refused_in_the_same_shape(proving_settings) -> None:
-    """The framework's own limit answered with its own error format."""
+@pytest.mark.parametrize("number", [101, 1500])
+def test_too_many_parameters_are_refused_in_the_same_shape(proving_settings, number) -> None:
+    """The framework's own limit answered with its own error format, and some
+    of its versions have none."""
     world = _small_world(proving_settings)
 
     response = world["http"].post(
         "/token",
-        content="&".join(f"p{i}=1" for i in range(1500)),
+        content="&".join(f"p{i}=1" for i in range(number)),
         headers={"Content-Type": "application/x-www-form-urlencoded"},
     )
 
     _oauth_refusal(response)
+
+
+def test_a_parameter_nobody_defined_is_ignored(proving_settings) -> None:
+    """RFC 6749 s3.2: unrecognised parameters MUST be ignored. A hundred is the
+    limit, not a hundred minus the ones the server knows."""
+    world = _small_world(proving_settings)
+
+    response = world["http"].post("/token", data={f"p{i}": "1" for i in range(100)})
+
+    assert response.json()["error"] == "invalid_client", "authentication was reached"
 
 
 # --- registry keys -----------------------------------------------------------------

@@ -31,7 +31,6 @@ from joserfc import jwt as jose
 from sts.app import create_app
 from sts.clients import ClientRegistry
 from sts.config import TOKEN_EXCHANGE_GRANT, Settings
-from sts.delegation import AssertionStore
 from sts.evidence import build_bundle, trusted_keys_from_registry
 from sts.keystore import KeyStore
 from sts.metadata import ACCESS_TOKEN_TYPE
@@ -777,14 +776,13 @@ class _World:
             }
         }
         self.registry = ClientRegistry.from_mapping(self.document)
-        self.tokens, self.assertions = TokenStore(), AssertionStore()
+        self.tokens = TokenStore()
         self.http = TestClient(
             create_app(
                 settings=self.settings,
                 keystore=KeyStore(),
                 registry=self.registry,
                 token_store=self.tokens,
-                assertion_store=self.assertions,
             )
         )
         self.keys = trusted_keys_from_registry(self.registry)
@@ -880,7 +878,7 @@ def test_the_server_and_the_verifier_agree_on_which_chains_may_exist(depths, iss
                 "already appears" in why
                 or "cannot also act on it" in why
                 or "hops deep" in why
-                or "not permitted to delegate" in why
+                or "may not receive a delegation" in why
             ), (names, why)
             assert by_hand.hops[-1]["error"] in ("cycle", "too deep for this client"), (
                 names,
@@ -891,7 +889,6 @@ def test_the_server_and_the_verifier_agree_on_which_chains_may_exist(depths, iss
             exported = build_bundle(
                 claims_of(token)["jti"],
                 store=world.tokens,
-                assertion_store=world.assertions,
                 registry=world.registry,
                 settings=world.settings,
             )
@@ -939,16 +936,19 @@ def test_registry_depths_are_read_as_the_server_reads_them() -> None:
         "clients": {
             "a": {"max_delegation_depth": 3},
             "b": {},
-            "c": {"max_delegation_depth": True},
-            "d": {"max_delegation_depth": "2"},
             "e": "not an entry",
         }
     }
 
-    # Missing is 0, as for the server. A value the server would refuse to load
-    # is left out, not guessed at.
+    # Missing is 0, as for the server.
     assert depth_limits_from_registry(document) == {"a": 3, "b": 0, "e": 0}
     assert depth_limits_from_registry("not a registry") == {}
+
+
+@pytest.mark.parametrize("value", [True, "2", None, 1.5])
+def test_a_registry_depth_the_server_would_refuse_is_an_error_and_not_no_limit(value) -> None:
+    with pytest.raises(ValueError, match="max_delegation_depth"):
+        depth_limits_from_registry({"clients": {"c": {"max_delegation_depth": value}}})
 
 
 # --- 3. a key that is not valid for ever ------------------------------------------

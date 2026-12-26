@@ -21,7 +21,7 @@ from joserfc.jwk import ECKey
 from sts.app import create_app
 from sts.clients import ClientRegistry
 from sts.config import TOKEN_EXCHANGE_GRANT
-from sts.delegation import AssertionStore, link_hash
+from sts.delegation import link_hash
 from sts.evidence import build_bundle, trusted_keys_from_registry
 from sts.metadata import ACCESS_TOKEN_TYPE
 from sts.replay import JtiCache
@@ -61,14 +61,13 @@ def chain(proving_settings):
             }
         }
     )
-    tokens, assertions = TokenStore(), AssertionStore()
+    tokens = TokenStore()
     http = TestClient(
         create_app(
             settings=proving_settings,
             registry=registry,
             jti_cache=JtiCache(),
             token_store=tokens,
-            assertion_store=assertions,
         )
     )
 
@@ -111,7 +110,6 @@ def chain(proving_settings):
     bundle = build_bundle(
         _claims(t3)["jti"],
         store=tokens,
-        assertion_store=assertions,
         registry=registry,
         settings=proving_settings,
     )

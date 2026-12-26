@@ -17,7 +17,6 @@ from typing import Any
 
 from .clients import ClientRegistry
 from .config import Settings
-from .delegation import AssertionStore
 from .tokens import IssuedToken, TokenStore
 
 
@@ -37,11 +36,21 @@ def trusted_keys_from_registry(registry: ClientRegistry) -> dict[str, Any]:
             continue
         keys = []
         for key in client.jwks.keys:
-            jwk = key.as_dict(private=False)
+            jwk: dict[str, Any] = dict(key.as_dict(private=False))
             jwk["kid"] = key.kid
             keys.append(jwk)
         out[client_id] = {"keys": keys}
     return out
+
+
+class EvidenceIncomplete(RuntimeError):
+    """Part of a chain is not recorded, so no bundle can be built for it.
+
+    ``TokenStore`` keeps a record for as long as anything derived from it is
+    recorded, so this should not be possible. A bundle that stops short of its
+    root looks exactly like one that was tampered with, and it would be the
+    clients in it, and not this server, that had to explain it.
+    """
 
 
 def chain_records(store: TokenStore, jti: str) -> list[IssuedToken]:
@@ -52,7 +61,11 @@ def chain_records(store: TokenStore, jti: str) -> list[IssuedToken]:
     while current is not None and current.jti not in seen:
         seen.add(current.jti)
         out.append(current)
-        current = store.get(current.parent_jti) if current.parent_jti else None
+        if current.parent_jti is None:
+            return out
+        current = store.get(current.parent_jti)
+    if out:
+        raise EvidenceIncomplete(f"the chain of {jti!r} does not reach its root")
     return out
 
 
@@ -60,7 +73,6 @@ def build_bundle(
     jti: str,
     *,
     store: TokenStore,
-    assertion_store: AssertionStore,
     registry: ClientRegistry,
     settings: Settings,
 ) -> dict[str, Any]:
@@ -87,18 +99,13 @@ def build_bundle(
             "revoked_at": record.revoked_at.isoformat() if record.revoked_at else None,
         }
         if record.chain_hash:
-            assertion = assertion_store.get(record.chain_hash)
-            entry["assertion"] = assertion.raw if assertion else None
+            entry["assertion"] = record.assertion
         hops.append(entry)
 
     # Only the keys of clients that appear in the chain, so the bundle does not
     # become a copy of the whole registry.
     involved = {r.client_id for r in records} | {r.subject for r in records}
-    for record in records:
-        if record.chain_hash:
-            assertion = assertion_store.get(record.chain_hash)
-            if assertion:
-                involved.add(assertion.delegator)
+    involved |= {r.delegator for r in records if r.delegator is not None}
 
     keys: dict[str, Any] = {}
     for client_id in sorted(involved):

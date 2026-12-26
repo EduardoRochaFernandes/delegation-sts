@@ -16,7 +16,7 @@ from sts.config import Settings
 from sts.replay import JtiCache
 from sts.tokens import TokenStore
 
-from ..conftest import RESOURCE, RegisteredClient  # noqa: TID252
+from ..conftest import RESOURCE, RegisteredClient, obtain_token  # noqa: TID252
 
 pytestmark = pytest.mark.negative
 
@@ -198,11 +198,26 @@ def test_one_clients_token_quota_does_not_block_another(settings, keystore) -> N
     assert _try_issue(http, other, settings) == 200
 
 
-def test_an_empty_token_parameter_is_inactive_not_an_error(
-    client: TestClient, registered_client: RegisteredClient, settings
+@pytest.mark.parametrize("endpoint", ["/introspect", "/revoke", "/evidence"])
+@pytest.mark.parametrize("sent", [{}, {"token": ""}, {"tokn": "GENUINE"}])
+def test_a_request_that_names_no_token_is_an_error(
+    client: TestClient, registered_client: RegisteredClient, settings, endpoint, sent
 ) -> None:
-    body = client.post("/introspect", data={**registered_client.form(settings), "token": ""}).json()
-    assert body == {"active": False}
+    """RFC 7009 s2.1 and RFC 7662 s2.1 make ``token`` REQUIRED. A client that
+    misspelt it at ``/revoke`` was told 200, and its token went on working."""
+    token = obtain_token(client, registered_client, settings)["body"]["access_token"]
+    sent = {name: value.replace("GENUINE", token) for name, value in sent.items()}
+
+    response = client.post(endpoint, data={**registered_client.form(settings), **sent})
+
+    assert (response.status_code, response.json()["error"]) == (400, "invalid_request")
+    assert response.json()["error_description"] == "token is required"
+
+
+def test_the_missing_token_is_reported_only_to_a_caller_that_authenticated(
+    client: TestClient,
+) -> None:
+    assert client.post("/revoke", data={}).json()["error"] == "invalid_client"
 
 
 def test_introspection_does_not_reveal_scope_of_an_expired_token(

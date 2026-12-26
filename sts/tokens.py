@@ -15,14 +15,19 @@ reviewer has to point it out again — bounded **per client as well as globally*
 so one client cannot exhaust it and take issuance down for everyone. Issuance
 fails closed when a token cannot be recorded: issuing a token that could never
 afterwards be revoked would be worse than refusing.
+
+It is also the evidence store. The signed assertion behind a hop is part of the
+record of the token that hop produced, and a record is never discarded while a
+token derived from it is still recorded. Evidence therefore leaves from the
+newest end of a chain, one whole hop at a time, and what is left always reaches
+the root (ADR 0015).
 """
 
 from __future__ import annotations
 
 import threading
 import uuid
-from collections import defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -31,7 +36,9 @@ from joserfc import jwt
 from .clients import Client
 from .config import SUPPORTED_SIGNING_ALGS, Settings
 from .errors import InvalidScope, InvalidSubjectToken, InvalidTarget, TemporarilyUnavailable
+from .expiry import ExpiryQueue
 from .keystore import KeyStore
+from .scopes import split_scope
 
 #: RFC 9068 §2.1: the media type that distinguishes an access token from any
 #: other JWT. Phase 1b refuses this value in a *client assertion* for exactly
@@ -41,11 +48,6 @@ ACCESS_TOKEN_TYP = "at+jwt"  # noqa: S105
 #: Defaults, mirroring the replay cache.
 DEFAULT_MAX_TOKENS = 50_000
 DEFAULT_MAX_TOKENS_PER_CLIENT = 2_000
-
-#: RFC 6749 §3.3 allows visible ASCII except double quote and backslash. Those
-#: two are refused here; the registry also refuses whitespace and unprintable
-#: characters, but does not restrict a scope to ASCII.
-_FORBIDDEN_SCOPE_CHARS = frozenset('"\\')
 
 
 class TokenStoreFull(RuntimeError):
@@ -86,13 +88,49 @@ class IssuedToken:
     #: of a chain left every downstream token usable, which would make an
     #: "auditable chain" one that cannot actually be withdrawn.
     parent_jti: str | None = None
+    #: The delegation assertion that authorised this token, exactly as presented,
+    #: and who signed it. ``None`` for a token obtained directly.
+    assertion: str | None = None
+    delegator: str | None = None
 
     def is_active_at(self, now: datetime) -> bool:
         return self.revoked_at is None and self.expires_at > now
 
 
+@dataclass
+class _Holding:
+    """One client's records, as far as its quota is concerned."""
+
+    #: Records that count against the quota.
+    counted: int = 0
+    #: Records nothing was derived from: the ones that can be discarded.
+    ends: ExpiryQueue[str] = field(default_factory=ExpiryQueue)
+    #: Records something still recorded was derived from. Once expired they are
+    #: kept only as part of somebody's chain, and stop counting.
+    ancestors: ExpiryQueue[str] = field(default_factory=ExpiryQueue)
+
+
 class TokenStore:
-    """Bounded, in-memory record of issued tokens."""
+    """Bounded, in-memory record of issued tokens, and the evidence behind them.
+
+    **What is discarded, and when.** Nothing, while there is room. When a client
+    is at its quota, its own longest-expired record goes. When the whole store
+    is full, the longest-expired record of any client goes. A record that is not
+    expired is never discarded: the request is refused instead.
+
+    **A record with recorded descendants is not discarded.** It is part of their
+    evidence, and they may belong to somebody else: whoever started a chain could
+    otherwise erase its beginning by requesting tokens until their own quota was
+    full. Such a record stops counting against its own client's quota once it
+    has expired, or a client that delegates a lot would fill its quota with
+    records it cannot get rid of. It is held by the records derived from it,
+    which do count, against the clients that hold them. So what a client can
+    keep in here is its quota, plus the ancestors of what is in its quota.
+
+    :param max_tokens: everything recorded, by all clients.
+    :param max_tokens_per_client: a client's unexpired records, and its expired
+        ones that nothing was derived from.
+    """
 
     def __init__(
         self,
@@ -106,7 +144,14 @@ class TokenStore:
         self._max = max_tokens
         self._max_per_client = min(max_tokens_per_client, max_tokens)
         self._tokens: dict[str, IssuedToken] = {}
-        self._per_client: dict[str, int] = defaultdict(int)
+        self._holdings: dict[str, _Holding] = {}
+        #: The same records as every client's ``ends``, across all clients.
+        self._ends: ExpiryQueue[str] = ExpiryQueue()
+        #: How many recorded tokens were derived directly from this one.
+        self._children: dict[str, int] = {}
+        #: Expired ancestors, which no longer count against anybody's quota.
+        self._uncounted: set[str] = set()
+        self._hops = 0
         self._lock = threading.Lock()
 
     def __len__(self) -> int:
@@ -117,9 +162,16 @@ class TokenStore:
     def max_tokens_per_client(self) -> int:
         return self._max_per_client
 
+    @property
+    def recorded_hops(self) -> int:
+        """How many records carry the assertion that authorised them."""
+        with self._lock:
+            return self._hops
+
     def count_for(self, client_id: str) -> int:
         with self._lock:
-            return self._per_client.get(client_id, 0)
+            holding = self._holdings.get(client_id)
+            return holding.counted if holding else 0
 
     def live_count(self, now: datetime | None = None) -> int:
         """How many recorded tokens are unexpired and unrevoked. Read-only."""
@@ -127,78 +179,93 @@ class TokenStore:
         with self._lock:
             return sum(1 for record_ in self._tokens.values() if record_.is_active_at(now))
 
-    def _purge_locked(self, now: datetime) -> int:
-        stale = [jti for jti, rec in self._tokens.items() if rec.expires_at <= now]
-        for jti in stale:
-            rec = self._tokens.pop(jti)
-            remaining = self._per_client.get(rec.client_id, 1) - 1
-            if remaining > 0:
-                self._per_client[rec.client_id] = remaining
-            else:
-                self._per_client.pop(rec.client_id, None)
-        return len(stale)
+    def _became_an_end_locked(self, record_: IssuedToken) -> None:
+        """Nothing recorded is derived from this one any more, or yet."""
+        holding = self._holdings.setdefault(record_.client_id, _Holding())
+        holding.ancestors.remove(record_.jti)
+        holding.ends.add(record_.jti, record_.expires_at)
+        self._ends.add(record_.jti, record_.expires_at)
+        if record_.jti in self._uncounted:
+            self._uncounted.discard(record_.jti)
+            holding.counted += 1
 
-    def purge(self, now: datetime | None = None) -> int:
-        now = now or datetime.now(UTC)
-        with self._lock:
-            return self._purge_locked(now)
+    def _became_an_ancestor_locked(self, record_: IssuedToken) -> None:
+        holding = self._holdings[record_.client_id]
+        holding.ends.remove(record_.jti)
+        holding.ancestors.add(record_.jti, record_.expires_at)
+        self._ends.remove(record_.jti)
 
     def _drop_locked(self, jti: str) -> None:
-        rec = self._tokens.pop(jti)
-        remaining = self._per_client.get(rec.client_id, 1) - 1
-        if remaining > 0:
-            self._per_client[rec.client_id] = remaining
-        else:
-            self._per_client.pop(rec.client_id, None)
+        record_ = self._tokens.pop(jti)
+        holding = self._holdings[record_.client_id]
+        holding.ends.remove(jti)
+        self._ends.remove(jti)
+        holding.counted -= 1
+        self._hops -= record_.assertion is not None
+        parent = self._tokens.get(record_.parent_jti) if record_.parent_jti else None
+        if parent is not None:
+            self._children[parent.jti] -= 1
+            if not self._children[parent.jti]:
+                del self._children[parent.jti]
+                self._became_an_end_locked(parent)
+        if not holding.counted and not len(holding.ancestors):
+            del self._holdings[record_.client_id]
 
     def _make_room_locked(self, client_id: str, now: datetime) -> None:
-        """Discard as little as will let one more record in.
+        """Discard as little as will let one more record in, or raise.
 
-        Expired records are evidence, so they are kept until the space is
-        needed, and then only the oldest go. A client that fills **its own**
-        quota discards only its own expired records: an earlier version purged
-        every client's, which let any client erase everyone's evidence simply by
-        requesting tokens. Other clients' records are touched only when the
-        whole store is full.
+        The client's own first: what it gives up may be all the store needs.
+        Then again after each record the whole store gives up, because that one
+        may have been the last thing holding an ancestor of the client's, which
+        counts against the client once more and can itself go.
         """
-        if self._per_client.get(client_id, 0) >= self._max_per_client:
-            own_expired = sorted(
-                (
-                    r
-                    for r in self._tokens.values()
-                    if r.client_id == client_id and r.expires_at <= now
-                ),
-                key=lambda r: r.expires_at,
-            )
-            if own_expired:
-                self._drop_locked(own_expired[0].jti)
-        if len(self._tokens) >= self._max:
-            expired = sorted(
-                (r for r in self._tokens.values() if r.expires_at <= now),
-                key=lambda r: r.expires_at,
-            )
-            if expired:
-                self._drop_locked(expired[0].jti)
-
-    def record(self, token: IssuedToken) -> None:
-        with self._lock:
-            self._make_room_locked(token.client_id, token.issued_at)
-
-            if self._per_client.get(token.client_id, 0) >= self._max_per_client:
-                raise TokenStoreFull(
-                    f"client {token.client_id!r} holds "
-                    f"{self._per_client.get(token.client_id, 0)} unexpired tokens "
-                    f"(per-client limit {self._max_per_client})"
-                )
-            if len(self._tokens) >= self._max:
+        while True:
+            self._make_room_in_quota_locked(client_id, now)
+            if len(self._tokens) < self._max:
+                return
+            if (jti := self._ends.pop_expired(now)) is None:
                 raise TokenStoreFull(
                     f"token store holds {len(self._tokens)} unexpired tokens (limit {self._max})"
                 )
+            self._drop_locked(jti)
+
+    def _make_room_in_quota_locked(self, client_id: str, now: datetime) -> None:
+        holding = self._holdings.get(client_id)
+        if holding is None or holding.counted < self._max_per_client:
+            return
+        while (jti := holding.ancestors.pop_expired(now)) is not None:
+            self._uncounted.add(jti)
+            holding.counted -= 1
+        while holding.counted >= self._max_per_client:
+            if (jti := holding.ends.pop_expired(now)) is None:
+                raise TokenStoreFull(
+                    f"client {client_id!r} holds {holding.counted} unexpired tokens "
+                    f"(per-client limit {self._max_per_client})"
+                )
+            self._drop_locked(jti)
+
+    def record(self, token: IssuedToken) -> None:
+        with self._lock:
             if token.jti in self._tokens:
                 raise TokenStoreFull(f"duplicate jti {token.jti!r}")
+            self._make_room_locked(token.client_id, token.issued_at)
+            parent = None
+            if token.parent_jti is not None:
+                parent = self._tokens.get(token.parent_jti)
+                if parent is None:
+                    raise TokenStoreFull(
+                        f"{token.jti!r} was derived from {token.parent_jti!r}, which is no "
+                        "longer recorded; its chain could not be shown to anybody"
+                    )
 
             self._tokens[token.jti] = token
-            self._per_client[token.client_id] = self._per_client.get(token.client_id, 0) + 1
+            self._hops += token.assertion is not None
+            self._became_an_end_locked(token)
+            self._holdings[token.client_id].counted += 1
+            if parent is not None:
+                if parent.jti not in self._children:
+                    self._became_an_ancestor_locked(parent)
+                self._children[parent.jti] = self._children.get(parent.jti, 0) + 1
 
     def get(self, jti: str) -> IssuedToken | None:
         with self._lock:
@@ -251,18 +318,15 @@ def resolve_scope(client: Client, requested: str | None) -> frozenset[str]:
     if not requested.strip():
         raise InvalidScope("scope was supplied but empty; omit it to request the default")
 
-    tokens = requested.split()
-    for token in tokens:
-        if _FORBIDDEN_SCOPE_CHARS & set(token) or not token.isprintable():
-            raise InvalidScope("scope contains characters RFC 6749 s3.3 does not allow")
-
-    granted = set(tokens)
+    granted = split_scope(requested)
+    if granted is None:
+        raise InvalidScope("scope contains characters RFC 6749 s3.3 does not allow")
     unknown = granted - client.allowed_scopes
     if unknown:
         # Names the scopes, not the client's full entitlement: a client already
         # knows what it asked for, and should not learn what else exists.
         raise InvalidScope(f"scope not permitted for this client: {' '.join(sorted(unknown))}")
-    return frozenset(granted)
+    return granted
 
 
 def resolve_audience(settings: Settings, resource: str | None) -> str:
@@ -329,6 +393,16 @@ def _sign(
     )
 
 
+def not_before(subject: IssuedToken, now: datetime) -> datetime:
+    """The current time for a request about this token.
+
+    A clock that is corrected can go backwards, and then the token was issued
+    later than "now". A token derived from it at that moment would be recorded
+    as older than its parent, and evidence that says so does not verify.
+    """
+    return max(now, subject.issued_at)
+
+
 def issue_exchanged_token(
     *,
     settings: Settings,
@@ -343,6 +417,8 @@ def issue_exchanged_token(
     depth_limit: int | None = None,
     resource_limit: frozenset[str] | None = None,
     dpop_jkt: str | None = None,
+    assertion: str | None = None,
+    delegator: str | None = None,
     now: datetime | None = None,
 ) -> tuple[str, IssuedToken]:
     """Mint a delegated token: the subject is preserved, the actor is recorded.
@@ -351,7 +427,7 @@ def issue_exchanged_token(
     not a fresh token for the actor -- while ``act`` names who is acting. The
     ``client_id`` is the *acting* client, because that is who authenticated.
     """
-    now = now or datetime.now(UTC)
+    now = not_before(subject, now or datetime.now(UTC))
     expires_at = now + timedelta(seconds=settings.access_token_ttl_seconds)
     # Never outlive the token it was derived from: a chain must not be a way to
     # extend a credential's life indefinitely.
@@ -373,6 +449,8 @@ def issue_exchanged_token(
         resource_limit=resource_limit,
         dpop_jkt=dpop_jkt,
         parent_jti=subject.jti,
+        assertion=assertion,
+        delegator=delegator,
     )
     try:
         store.record(record_)

@@ -29,8 +29,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from queue import Queue
 
 ROOT = Path(__file__).resolve().parent.parent
 #: Seconds a single mutated test run may take before it is treated as a timeout.
@@ -66,6 +68,13 @@ APP = "sts/app.py"
 CLIENTS = "sts/clients.py"
 DPOP = "sts/dpop.py"
 RESOURCE_SERVER = "demo/resource_server.py"
+JOSE = "sts/jose.py"
+CLIENTAUTH = "sts/clientauth.py"
+TOKENS = "sts/tokens.py"
+EXPIRY = "sts/expiry.py"
+CONFIG = "sts/config.py"
+ERRORS = "sts/errors.py"
+SCOPES = "sts/scopes.py"
 
 MUTATIONS: dict[str, list[Mutation]] = {
     "verifier": [
@@ -80,8 +89,6 @@ MUTATIONS: dict[str, list[Mutation]] = {
             VERIFIER,
             "    if not isinstance(expected_issuer, str) or not expected_issuer:",
             "    if False:",
-            equivalent="paired with issuer-check: a missing expected issuer never equals the "
-            "bundle's issuer string, so that check refuses it. Kept for the clearer message.",
         ),
         Mutation(
             "root-subject-is-its-own-client",
@@ -104,8 +111,8 @@ MUTATIONS: dict[str, list[Mutation]] = {
         Mutation(
             "hop-not-before",
             VERIFIER,
-            "                if issued.timestamp() < nbf - skew:",
-            "                if False:",
+            "        if issued < _instant(nbf) - skew:",
+            "        if False:",
         ),
         Mutation(
             "records-have-identifiers",
@@ -128,34 +135,37 @@ MUTATIONS: dict[str, list[Mutation]] = {
         Mutation(
             "grant-names-a-delegatee",
             VERIFIER,
-            '            if not _is_identifier(grant.get("to")):',
-            "            if False:",
-            equivalent="paired with records-have-identifiers and delegatee-check: the record's "
-            "client_id must be a real identifier and must equal dlg.to.",
+            '    if not _is_identifier(grant.get("to")):',
+            "    if False:",
+            equivalent=(
+                "paired with records-have-identifiers and delegatee-check: the"
+                " record's client_id must be a real identifier and must equal"
+                " dlg.to."
+            ),
         ),
         Mutation(
             "clock-tolerance-applied",
             VERIFIER,
-            "            if not (iat - skew <= issued.timestamp() <= exp + skew):",
-            "            if not (iat <= issued.timestamp() <= exp):",
+            "    if not (iat - skew <= issued <= exp + skew):",
+            "    if not (iat <= issued.timestamp() <= exp):",
         ),
         Mutation(
             "as-of-nothing-dated-later",
             VERIFIER,
-            "            if as_of is not None and iat - skew > as_of.timestamp():",
-            "            if False:",
+            "    if audit.as_of is not None and iat - skew > audit.as_of:",
+            "    if False:",
         ),
         Mutation(
             "as-of-newest-token-live",
             VERIFIER,
-            "        if not (begins.timestamp() - skew <= moment <= ends.timestamp() + skew):",
-            "        if False:",
+            "    if not (begins.timestamp() - skew <= moment <= ends.timestamp() + skew):",
+            "    if False:",
         ),
         Mutation(
             "times-are-finite",
             VERIFIER,
-            "            if not _is_time(iat) or not _is_time(exp):",
-            "            if False:",
+            "    if not _is_time(raw_iat) or not _is_time(raw_exp):",
+            "    if False:",
         ),
         Mutation(
             "inactive-signer-not-trusted",
@@ -184,8 +194,7 @@ MUTATIONS: dict[str, list[Mutation]] = {
         Mutation(
             "record-does-not-outlive-parent",
             VERIFIER,
-            "        if previous_issued is not None and (issued < previous_issued or"
-            " expires > previous_expires):",
+            "        if previous is not None and (issued < previous[0] or expires > previous[1]):",
             "        if False:",
         ),
         Mutation(
@@ -199,115 +208,115 @@ MUTATIONS: dict[str, list[Mutation]] = {
             VERIFIER,
             "            bundle,\n            trusted_keys,\n            expected_issuer,",
             "            bundle,\n"
-            '            (bundle.get("client_keys") if isinstance(bundle, dict) else None)'
-            " or trusted_keys,\n"
+            '            (bundle.get("client_keys") if isinstance(bundle,'
+            " dict) else None) or trusted_keys,\n"
             "            expected_issuer,",
         ),
         Mutation(
             "issuer-check",
             VERIFIER,
-            "    if issuer != expected_issuer:",
+            "    if issuer != audit.issuer:",
             "    if False:",
         ),
         Mutation(
             "aud-check",
             VERIFIER,
-            "            if audience != issuer and audience != [issuer]:",
-            "            if False:",
+            "    if audience != audit.issuer and audience != [audit.issuer]:",
+            "    if False:",
         ),
         Mutation(
             "delegator-check",
             VERIFIER,
-            "            if delegator != expected_delegator:",
-            "            if False:",
+            "    if delegator != chain.delegator:",
+            "    if False:",
         ),
         Mutation(
             "assertion-subject-check",
             VERIFIER,
-            '            if claims.get("sub") != subject:',
-            "            if False:",
+            '    if claims.get("sub") != chain.subject:',
+            "    if False:",
         ),
         Mutation(
             "record-subject-check",
             VERIFIER,
-            '            if hop.get("subject") != subject:',
-            "            if False:",
+            '    if hop.get("subject") != chain.subject:',
+            "    if False:",
         ),
         Mutation(
             "delegatee-check",
             VERIFIER,
-            '            if grant.get("to") != hop.get("client_id"):',
-            "            if False:",
+            '    if grant.get("to") != hop.get("client_id"):',
+            "    if False:",
         ),
         Mutation(
             "parent-hash-check",
             VERIFIER,
-            '            if (grant.get("parent_hash") or None) != (previous_hash or None):',
-            "            if False:",
+            '    if (grant.get("parent_hash") or None) != (chain.previous_hash or None):',
+            "    if False:",
         ),
         Mutation(
             "parent-jti-check",
             VERIFIER,
-            '            if hop.get("parent_jti") != previous_jti:',
-            "            if False:",
+            '    if hop.get("parent_jti") != chain.previous_jti:',
+            "    if False:",
         ),
         Mutation(
             "act-check",
             VERIFIER,
-            '            if hop.get("act") != expected_act:',
-            "            if False:",
+            '    if hop.get("act") != act:',
+            "    if False:",
         ),
         Mutation(
             "typ-check",
             VERIFIER,
-            "            if not isinstance(typ, str) or typ.lower() != DELEGATION_TYP:",
-            "            if False:",
+            "    if _media_type(typ) != DELEGATION_TYP:",
+            "    if False:",
         ),
         Mutation(
             "lifetime-bound",
             VERIFIER,
-            "            if exp - iat > MAX_ASSERTION_LIFETIME_SECONDS:",
-            "            if False:",
+            "    if exp - iat > timedelta(seconds=MAX_ASSERTION_LIFETIME_SECONDS):",
+            "    if False:",
         ),
         Mutation(
             "valid-at-issuance",
             VERIFIER,
-            "            if not (iat - skew <= issued.timestamp() <= exp + skew):",
-            "            if False:",
+            "    if not (iat - skew <= issued <= exp + skew):",
+            "    if False:",
         ),
         Mutation(
             "depth-ceiling",
             VERIFIER,
-            "            if depth > depth_ceiling:",
-            "            if False:",
+            "    if chain.depth > chain.depth_ceiling:",
+            "    if False:",
         ),
         Mutation(
             "max-depth-sanity",
             VERIFIER,
-            "            if raw_depth < 1:",
-            "            if False:",
+            "    if raw_depth < 1:",
+            "    if False:",
             equivalent=(
-                "paired with depth-ceiling: max_depth below 1 makes the ceiling 0, so the ceiling "
-                "check refuses the hop anyway."
+                "paired with depth-ceiling: max_depth below 1 makes the ceiling 0,"
+                " so the ceiling check refuses the hop anyway."
             ),
         ),
         Mutation(
             "chain-hash-recompute",
             VERIFIER,
-            '            if recomputed != hop.get("chain_hash"):',
-            "            if False:",
+            '    if recomputed != hop.get("chain_hash"):',
+            "    if False:",
         ),
         Mutation(
             "scope-within-grant",
             VERIFIER,
-            "            if not token_scope <= granted:",
-            "            if False:",
+            "    if not token_scope <= granted:",
+            "    if False:",
         ),
         Mutation(
             "scope-narrowing",
             VERIFIER,
-            "            if not token_scope <= previous_scope:",
-            "            if False:",
+            "    if not token_scope <= chain.previous_scope:",
+            "    if False:",
         ),
         Mutation(
             "root-no-chain-hash",
@@ -315,24 +324,29 @@ MUTATIONS: dict[str, list[Mutation]] = {
             '    if root.get("chain_hash") or root.get("assertion"):',
             "    if False:",
         ),
-        Mutation("root-no-parent", VERIFIER, '    if root.get("parent_jti"):', "    if False:"),
+        Mutation(
+            "root-no-parent",
+            VERIFIER,
+            '    if root.get("parent_jti"):',
+            "    if False:",
+        ),
         Mutation(
             "cycle-client-acts-twice",
             VERIFIER,
-            '            if hop.get("client_id") in actors:',
-            "            if False:",
+            "    if delegatee in chain.actors:",
+            "    if False:",
         ),
         Mutation(
             "cycle-subject-acts-on-its-own-token",
             VERIFIER,
-            '            if depth > 1 and hop.get("client_id") == subject:',
-            "            if False:",
+            "    if chain.depth > 1 and delegatee == chain.subject:",
+            "    if False:",
         ),
         Mutation(
             "narrowing-a-fresh-token-is-not-a-cycle",
             VERIFIER,
-            '            if depth > 1 and hop.get("client_id") == subject:',
-            '            if hop.get("client_id") == subject:',
+            "    if chain.depth > 1 and delegatee == chain.subject:",
+            "    if delegatee == chain.subject:",
         ),
         Mutation(
             "one-key-per-identifier",
@@ -361,8 +375,8 @@ MUTATIONS: dict[str, list[Mutation]] = {
         Mutation(
             "key-is-judged-at-the-record-time",
             VERIFIER,
-            "            expired = _outside_key_validity(key_jwk, issued.timestamp(), skew)",
-            "            expired = _outside_key_validity(key_jwk, iat, skew)",
+            "    expired = _outside_key_validity(key_jwk, issued.timestamp(), audit.skew)",
+            "    expired = _outside_key_validity(key_jwk, raw_iat, audit.skew)",
         ),
         Mutation(
             "key-must-be-a-signature-key",
@@ -373,8 +387,8 @@ MUTATIONS: dict[str, list[Mutation]] = {
         Mutation(
             "key-operations-must-include-verify",
             VERIFIER,
-            '    return operations is None or (isinstance(operations, list) and "verify" in'
-            " operations)",
+            "    return operations is None or (isinstance(operations, list)"
+            ' and "verify" in operations)',
             "    return True",
         ),
         Mutation(
@@ -398,9 +412,9 @@ MUTATIONS: dict[str, list[Mutation]] = {
         Mutation(
             "registry-depth-limit",
             VERIFIER,
-            "            if allowed_depth is not None and depth > min(allowed_depth,"
-            " MAX_CHAIN_DEPTH):",
-            "            if False:",
+            "    if allowed_depth is not None and chain.depth >"
+            " min(allowed_depth, MAX_CHAIN_DEPTH):",
+            "    if False:",
         ),
         Mutation(
             "a-failed-chain-is-not-bound",
@@ -429,7 +443,8 @@ MUTATIONS: dict[str, list[Mutation]] = {
         Mutation(
             "token-algorithm-comes-from-the-key",
             VERIFIER,
-            "                # Decided by the key, never by the token's own header.\n"
+            "                # Decided by the key, never by the token's own"
+            " header.\n"
             "                algorithms=[_algorithm_for(key)],",
             '                algorithms=[header.get("alg")],',
         ),
@@ -460,8 +475,8 @@ MUTATIONS: dict[str, list[Mutation]] = {
         Mutation(
             "key-validity-applied-to-a-hop",
             VERIFIER,
-            "            if expired:\n                raise _HopFail(",
-            "            if False:\n                raise _HopFail(",
+            "    if expired:\n        raise _HopFail(",
+            "    if False:\n        raise _HopFail(",
         ),
         Mutation(
             "key-validity-applied-to-a-token",
@@ -484,16 +499,37 @@ MUTATIONS: dict[str, list[Mutation]] = {
         Mutation(
             "token-is-an-access-token",
             VERIFIER,
-            "        if not isinstance(typ, str) or typ.lower() != ACCESS_TOKEN_TYP:",
+            "        if _media_type(typ) != ACCESS_TOKEN_TYP:",
             "        if False:",
+        ),
+        Mutation(
+            "token-asks-for-no-extension",
+            VERIFIER,
+            "        if _needs_an_extension(header):\n            result.fail(",
+            "        if False:\n            result.fail(",
+        ),
+        Mutation(
+            "service-key-is-the-one-that-was-loaded",
+            VERIFIER,
+            "        owner = owners.get(_numbers_of(key))",
+            "        owner = owners.get(_key_numbers(key_jwk) or ())",
+        ),
+        Mutation(
+            "a-shared-secret-is-no-key",
+            VERIFIER,
+            "    if not isinstance(key, (EllipticCurvePublicKey, RSAPublicKey)):",
+            "    if False:",
         ),
         Mutation(
             "token-signature",
             VERIFIER,
-            "                # Decided by the key, never by the token's own header.\n"
+            "                # Decided by the key, never by the token's own"
+            " header.\n"
             "                algorithms=[_algorithm_for(key)],\n"
-            "                # The token is long dead by the time anyone audits it; what matters\n"
-            "                # is that it was signed, and what was signed into it.\n"
+            "                # The token is long dead by the time anyone"
+            " audits it; what matters\n"
+            "                # is that it was signed, and what was signed into"
+            " it.\n"
             "                options={\n",
             "                algorithms=[_algorithm_for(key)],\n"
             "                options={\n"
@@ -509,7 +545,8 @@ MUTATIONS: dict[str, list[Mutation]] = {
             "token-belongs-to-this-bundle",
             VERIFIER,
             "        record = by_jti.get(jti) if isinstance(jti, str) else None",
-            "        record = by_jti.get(jti) if isinstance(jti, str) else None\n"
+            "        record = by_jti.get(jti) if isinstance(jti, str) else"
+            " None\n"
             "        record = record or hops[-1]",
         ),
         Mutation(
@@ -533,34 +570,33 @@ MUTATIONS: dict[str, list[Mutation]] = {
         Mutation(
             "hop-was-made-from-the-token-named",
             VERIFIER,
-            "            if named_token is not None and named_token != previous_jti:",
-            "            if False:",
+            '    if "token_jti" in grant and grant["token_jti"] != chain.previous_jti:',
+            "    if False:",
         ),
         Mutation(
             "token-went-where-the-delegator-allowed",
             VERIFIER,
-            '            if allowed_resources is not None and hop.get("audience") not in'
-            " allowed_resources:",
-            "            if False:",
+            "    if chain.resources is not None and"
+            ' hop.get("audience") not in list(chain.resources):',
+            "    if False:",
         ),
         Mutation(
             "destination-limit-only-narrows-down-a-chain",
             VERIFIER,
-            "                    set(named) if allowed_resources is None else allowed_resources"
-            " & set(named)",
-            "                    set(named)",
+            "set(named) if chain.resources is None else chain.resources & set(named)",
+            "set(named)",
         ),
         Mutation(
             "destination-is-a-list-of-strings",
             VERIFIER,
-            "                    or not all(isinstance(item, str) and item for item in named)",
-            "                    or False",
+            "        or not all(isinstance(item, str) and item for item in named)",
+            "        or False",
         ),
         Mutation(
             "registration-had-not-ended",
             VERIFIER,
-            "                if ended is not None and issued >= ended:",
-            "                if False:",
+            "        if ended is not None and issued >= ended:",
+            "        if False:",
         ),
         Mutation(
             "a-bare-end-date-includes-its-day-for-the-verifier",
@@ -571,8 +607,8 @@ MUTATIONS: dict[str, list[Mutation]] = {
         Mutation(
             "a-binding-is-not-dropped-down-a-chain",
             VERIFIER,
-            '            if previous_bound and not hop.get("cnf_jkt"):',
-            "            if False:",
+            '    if chain.previous_bound and not hop.get("cnf_jkt"):',
+            "    if False:",
         ),
         Mutation(
             "a-record-binding-is-a-thumbprint",
@@ -604,12 +640,109 @@ MUTATIONS: dict[str, list[Mutation]] = {
             'material = f"{previous}{_HASH_SEPARATOR}{_assertion_digest(assertion_jwt)}"',
             "material = _assertion_digest(assertion_jwt)",
         ),
+        Mutation(
+            "unknown-limit-fails-the-hop",
+            VERIFIER,
+            "    if unknown:\n        raise _HopFail(",
+            "    if False:\n        raise _HopFail(",
+        ),
+        Mutation(
+            "critical-header-fails-the-hop",
+            VERIFIER,
+            "    if _needs_an_extension(header):\n        raise _HopFail(",
+            "    if False:\n        raise _HopFail(",
+        ),
+        Mutation(
+            "typ-is-read-in-one-spelling",
+            VERIFIER,
+            '    return rest if prefix == "application" and rest and "/" not in rest else lowered',
+            "    return lowered",
+        ),
+        Mutation(
+            "null-token-is-not-no-token",
+            VERIFIER,
+            '    if "token_jti" in grant and grant["token_jti"] != chain.previous_jti:',
+            '    if grant.get("token_jti") and grant["token_jti"] != chain.previous_jti:',
+        ),
+        Mutation(
+            "null-resource-is-not-no-limit",
+            VERIFIER,
+            '    if "resource" not in grant:',
+            '    if grant.get("resource") is None:',
+        ),
+        Mutation(
+            "grant-scope-syntax",
+            VERIFIER,
+            "    if not all(_SCOPE_TOKEN.fullmatch(name) for name in granted):",
+            "    if False:",
+        ),
+        Mutation(
+            "last-delegatee-is-registered",
+            VERIFIER,
+            "    if audit.registered is not None and delegatee not in audit.registered:",
+            "    if False:",
+        ),
+        Mutation(
+            "inactive-client-is-not-registered",
+            VERIFIER,
+            "if isinstance(entry, dict) and (include_inactive or"
+            ' entry.get("active", True) is True)',
+            "if isinstance(entry, dict)",
+        ),
+        Mutation(
+            "keys-compared-as-numbers",
+            VERIFIER,
+            '        numbers.append(int.from_bytes(raw, "big"))',
+            "        numbers.append(raw)",
+        ),
+        Mutation(
+            "unreadable-client-key-is-not-ignored",
+            VERIFIER,
+            "        if numbers is None:\n            result.fail(",
+            "        if numbers is None:\n            continue\n            result.fail(",
+        ),
+        Mutation(
+            "disabled-clients-keys-are-compared",
+            VERIFIER,
+            "            everyone = keys_from_registry(registry, include_inactive=True)",
+            "            everyone = None",
+        ),
+        Mutation(
+            "one-thing-said-twice",
+            VERIFIER,
+            "        if name in seen:\n            raise ValueError(",
+            "        if False:\n            raise ValueError(",
+        ),
+        Mutation(
+            "file-errors-are-one-printable-line",
+            VERIFIER,
+            '        print(_one_line(f"cannot read input: {exc}"), file=sys.stderr)',
+            '        print(f"cannot read input: {exc}", file=sys.stderr)',
+        ),
+        Mutation(
+            "null-scope-list-is-no-scope",
+            VERIFIER,
+            "        if allowed is None:\n            allowed = []",
+            "        if allowed is None:\n            continue",
+        ),
+        Mutation(
+            "times-are-read-to-the-microsecond",
+            VERIFIER,
+            "    if exp - iat > timedelta(seconds=MAX_ASSERTION_LIFETIME_SECONDS):",
+            "    if raw_exp - raw_iat > MAX_ASSERTION_LIFETIME_SECONDS:",
+        ),
+        Mutation(
+            "assertion-ends-after-it-begins",
+            VERIFIER,
+            "    if exp <= iat:\n        raise _HopFail(",
+            "    if False:\n        raise _HopFail(",
+        ),
     ],
     "delegation": [
         Mutation(
             "dlg-typ",
             DELEGATION,
-            "    if not isinstance(typ, str) or typ.lower() != DELEGATION_TYP:",
+            '    if media_type(header.get("typ")) != DELEGATION_TYP:',
             "    if False:",
         ),
         Mutation(
@@ -618,9 +751,9 @@ MUTATIONS: dict[str, list[Mutation]] = {
             "    if alg not in SUPPORTED_SIGNING_ALGS:",
             "    if False:",
             equivalent=(
-                "jwt.decode is called with algorithms=[alg] from the same header, so an "
-                "unsupported algorithm is refused there instead - different reason_code, same "
-                "outcome."
+                "jwt.decode is called with algorithms=[alg] from the same header,"
+                " so an unsupported algorithm is refused there instead - different"
+                " reason_code, same outcome."
             ),
         ),
         Mutation(
@@ -629,8 +762,8 @@ MUTATIONS: dict[str, list[Mutation]] = {
             "    if not isinstance(kid, str) or not kid:",
             "    if False:",
             equivalent=(
-                "a missing kid matches no registered key, so the lookup below refuses it as "
-                "delegation_kid_unknown."
+                "a missing kid matches no registered key, so the lookup below"
+                " refuses it as delegation_kid_unknown."
             ),
         ),
         Mutation(
@@ -639,9 +772,9 @@ MUTATIONS: dict[str, list[Mutation]] = {
             "    if issuer != expected_delegator:",
             "    if False:",
             equivalent=(
-                "paired with dlg-claims-tampered, which re-checks iss against expected_delegator "
-                "on the verified payload. Removing both fails 2 tests; removing either alone "
-                "changes nothing."
+                "paired with dlg-claims-tampered, which re-checks iss against"
+                " expected_delegator on the verified payload. Removing both fails"
+                " 2 tests; removing either alone changes nothing."
             ),
         ),
         Mutation(
@@ -659,7 +792,8 @@ MUTATIONS: dict[str, list[Mutation]] = {
         Mutation(
             "dlg-signature",
             DELEGATION,
-            "        verified = jwt.decode(assertion, key, algorithms=[alg]).claims",
+            "        verified = jwt.decode(assertion, key, algorithms=[alg],"
+            " registry=INBOUND).claims",
             "        verified = unverified",
         ),
         Mutation(
@@ -667,7 +801,7 @@ MUTATIONS: dict[str, list[Mutation]] = {
             DELEGATION,
             '    if verified.get("iss") != expected_delegator:',
             "    if False:",
-            equivalent=("paired with dlg-expected-delegator; see that entry."),
+            equivalent="paired with dlg-expected-delegator; see that entry.",
         ),
         Mutation(
             "dlg-audience",
@@ -683,7 +817,7 @@ MUTATIONS: dict[str, list[Mutation]] = {
         ),
         Mutation(
             "audience-is-the-issuer-alone",
-            "sts/clientauth.py",
+            CLIENTAUTH,
             "    return isinstance(audience, list) and audience == [issuer]",
             "    return isinstance(audience, list) and issuer in audience",
         ),
@@ -702,8 +836,8 @@ MUTATIONS: dict[str, list[Mutation]] = {
         Mutation(
             "dlg-max-depth-valid",
             DELEGATION,
-            "    if isinstance(max_depth, bool) or not isinstance(max_depth, int)"
-            " or max_depth < 1:",
+            "    if isinstance(max_depth, bool) or not isinstance(max_depth,"
+            " int) or max_depth < 1:",
             "    if False:",
         ),
         Mutation(
@@ -712,19 +846,30 @@ MUTATIONS: dict[str, list[Mutation]] = {
             "    if (parent_hash or None) != (expected_parent_hash or None):",
             "    if False:",
         ),
-        Mutation("dlg-expired", DELEGATION, "    if expires_at <= now - skew:", "    if False:"),
+        Mutation(
+            "dlg-expired",
+            DELEGATION,
+            "    if expires_at <= now - skew:",
+            "    if False:",
+        ),
         Mutation(
             "dlg-lifetime-vs-now",
             DELEGATION,
             "    if expires_at > now + MAX_DELEGATION_LIFETIME + skew:",
             "    if False:",
             equivalent=(
-                "iat is mandatory here, and the iat-future and exp-minus-iat checks together "
-                "already imply exp <= now + skew + MAX. Demonstrated: with this removed, an "
-                "assertion long enough to trip it is refused as iat_invalid instead."
+                "iat is mandatory here, and the iat-future and exp-minus-iat"
+                " checks together already imply exp <= now + skew + MAX."
+                " Demonstrated: with this removed, an assertion long enough to"
+                " trip it is refused as iat_invalid instead."
             ),
         ),
-        Mutation("dlg-iat-future", DELEGATION, "    if issued_at > now + skew:", "    if False:"),
+        Mutation(
+            "dlg-iat-future",
+            DELEGATION,
+            "    if issued_at > now + skew:",
+            "    if False:",
+        ),
         Mutation(
             "dlg-lifetime-vs-iat",
             DELEGATION,
@@ -737,12 +882,53 @@ MUTATIONS: dict[str, list[Mutation]] = {
             "    if not isinstance(jti, str) or not jti or len(jti) > MAX_JTI_LENGTH:",
             "    if False:",
         ),
-        Mutation("dlg-replay", DELEGATION, "    if not first_use:", "    if False:"),
+        Mutation(
+            "dlg-replay",
+            DELEGATION,
+            "    if not first_use:",
+            "    if False:",
+        ),
         Mutation(
             "dlg-size-cap",
             DELEGATION,
             '    if len(assertion.encode("utf-8", errors="ignore")) > MAX_ASSERTION_BYTES:',
             "    if False:",
+        ),
+        Mutation(
+            "dlg-critical-header",
+            DELEGATION,
+            "    if needs_an_extension(header):",
+            "    if False:",
+        ),
+        Mutation(
+            "dlg-unknown-member",
+            DELEGATION,
+            "    if set(grant) - GRANT_MEMBERS:",
+            "    if False:",
+        ),
+        Mutation(
+            "dlg-scope-syntax",
+            DELEGATION,
+            '    if scope is None:\n        raise InvalidDelegation("delegation_scope_shape")',
+            "    if scope is None:\n        scope = frozenset(raw_scope.split())",
+        ),
+        Mutation(
+            "dlg-exp-after-iat",
+            DELEGATION,
+            "    if expires_at <= issued_at:",
+            "    if False:",
+        ),
+        Mutation(
+            "dlg-null-token",
+            DELEGATION,
+            '    if "token_jti" in grant:',
+            '    if grant.get("token_jti") is not None:',
+        ),
+        Mutation(
+            "dlg-null-resource",
+            DELEGATION,
+            '    if "resource" in grant:',
+            '    if grant.get("resource") is not None:',
         ),
     ],
     "exchange": [
@@ -780,9 +966,11 @@ MUTATIONS: dict[str, list[Mutation]] = {
             "min-depth-cap",
             EXCHANGE,
             "        if subject.depth_limit is not None:\n"
-            "            effective_cap = min(effective_cap, subject.depth_limit)",
+            "            effective_cap = min(effective_cap,"
+            " subject.depth_limit)",
             "        if False:\n"
-            "            effective_cap = min(effective_cap, subject.depth_limit)",
+            "            effective_cap = min(effective_cap,"
+            " subject.depth_limit)",
         ),
         Mutation(
             "assertion-depth-cap",
@@ -799,31 +987,22 @@ MUTATIONS: dict[str, list[Mutation]] = {
     ],
     "evidence": [
         Mutation(
-            "own-quota-purges-own-records-only",
-            "sts/tokens.py",
-            "                    if r.client_id == client_id and r.expires_at <= now",
-            "                    if r.expires_at <= now",
-        ),
-        Mutation(
             "failed-issue-gives-the-assertion-back",
             APP,
             "                release_delegation_assertion(request.assertion, jti_cache=jti_cache)",
             "                pass",
         ),
         Mutation(
-            "failed-issue-keeps-no-evidence",
-            APP,
-            "                    assertion_store.discard(request.chain_hash)",
-            "                    pass",
-        ),
-        Mutation(
             "entitlement-before-actor-token",
             EXCHANGE,
             "    if actor_token is not None:\n        # Supported only when it names",
             "    if actor_token is not None and False:\n        # Supported only when it names",
-            equivalent="not a removal of a check: the protection is the ORDER of two checks, "
-            "which a single-string mutation cannot reverse. Covered by "
-            "test_an_actor_token_does_not_reveal_whether_someone_elses_token_is_live.",
+            equivalent=(
+                "not a removal of a check: the protection is the ORDER of two"
+                " checks, which a single-string mutation cannot reverse. Covered"
+                " by test_an_actor_token_does_not_reveal_whether_someone_elses_toke"
+                "n_is_live."
+            ),
         ),
         Mutation(
             "export-ownership-check",
@@ -859,15 +1038,16 @@ MUTATIONS: dict[str, list[Mutation]] = {
             "health-probe-is-read-only",
             APP,
             '            "live_tokens": token_store.live_count(now),',
-            '            "live_tokens": token_store.purge(now) * 0 + len(token_store),',
+            '            "live_tokens": token_store._make_room_locked("", now)'
+            " or len(token_store),",
         ),
     ],
     "governance": [
         Mutation(
             "request-entitlement-is-enforced",
             APP,
-            "        if not client.may_request(audience, strict=settings.require_audience_"
-            "entitlements):",
+            "        if not client.may_request(target,"
+            " strict=settings.require_audience_entitlements):",
             "        if False:",
         ),
         Mutation(
@@ -909,8 +1089,8 @@ MUTATIONS: dict[str, list[Mutation]] = {
         Mutation(
             "own-token-exchange-honours-the-request-limit",
             EXCHANGE,
-            "    if subject.client_id == actor.client_id and not actor.may_request(target,"
-            " strict=strict):",
+            "    if subject.client_id == actor.client_id and not"
+            " actor.may_request(target, strict=strict):",
             "    if False:",
         ),
         Mutation(
@@ -939,7 +1119,7 @@ MUTATIONS: dict[str, list[Mutation]] = {
         ),
         Mutation(
             "token-binding-needs-assertions",
-            "sts/config.py",
+            CONFIG,
             "        if self.require_token_bound_delegation and not"
             " self.require_delegation_assertions:",
             "        if False:",
@@ -977,9 +1157,8 @@ MUTATIONS: dict[str, list[Mutation]] = {
         Mutation(
             "introspection-entitlement-is-enforced",
             APP,
-            "        if record is not None and not caller.may_read(record.client_id,"
-            " record.audience):",
-            "        if False:",
+            "        elif not caller.may_read(record.client_id, record.audience):",
+            "        elif False:",
         ),
         Mutation(
             "holder-may-read-its-own-token",
@@ -1007,7 +1186,7 @@ MUTATIONS: dict[str, list[Mutation]] = {
         ),
         Mutation(
             "expired-client-cannot-authenticate",
-            "sts/clientauth.py",
+            CLIENTAUTH,
             "    if client is None or not client.usable_at(now):",
             "    if client is None or not client.active:",
         ),
@@ -1022,8 +1201,11 @@ MUTATIONS: dict[str, list[Mutation]] = {
             EXCHANGE,
             "    if not actor.usable_at(now):",
             "    if not actor.active:",
-            equivalent="the actor has just authenticated, and authentication refuses a client "
-            "past its end date. Kept so the exchange does not depend on the order of two calls.",
+            equivalent=(
+                "the actor has just authenticated, and authentication refuses a"
+                " client past its end date. Kept so the exchange does not depend"
+                " on the order of two calls."
+            ),
         ),
         Mutation(
             "owner-is-not-approver",
@@ -1060,8 +1242,11 @@ MUTATIONS: dict[str, list[Mutation]] = {
             DELEGATION,
             "        if not isinstance(token_jti, str) or not token_jti:",
             "        if False:",
-            equivalent="paired with assertion-is-for-the-token-it-names: a value that is not a "
-            "non-empty string equals no token identifier, so the comparison refuses it.",
+            equivalent=(
+                "paired with assertion-is-for-the-token-it-names: a value that is"
+                " not a non-empty string equals no token identifier, so the"
+                " comparison refuses it."
+            ),
         ),
         Mutation(
             "token-binding-can-be-required",
@@ -1096,15 +1281,9 @@ MUTATIONS: dict[str, list[Mutation]] = {
             "    max_payload_length = 128000",
         ),
         Mutation(
-            "proof-header-size",
-            DPOP,
-            "    max_header_length = 4096",
-            "    max_header_length = 512000",
-        ),
-        Mutation(
             "proof-typ",
             DPOP,
-            "    if not isinstance(typ, str) or typ.lower() != DPOP_TYP:",
+            '    if media_type(header.get("typ")) != DPOP_TYP:',
             "    if False:",
         ),
         Mutation(
@@ -1112,61 +1291,6 @@ MUTATIONS: dict[str, list[Mutation]] = {
             DPOP,
             "    if not isinstance(alg, str) or alg not in SUPPORTED_SIGNING_ALGS:",
             "    if not isinstance(alg, str):",
-        ),
-        Mutation(
-            "proof-carries-no-private-key",
-            DPOP,
-            "    if PRIVATE_JWK_MEMBERS & set(jwk):",
-            "    if False:",
-            equivalent="paired with the `key.is_private` check after the key is imported, which "
-            "gives the same refusal with the same reason. This one runs on the JSON, before any "
-            "library is handed the key.",
-        ),
-        Mutation(
-            "proof-key-fits-its-algorithm",
-            DPOP,
-            "    if kty != _KEY_TYPE_FOR_ALG.get(alg):",
-            "    if False:",
-        ),
-        Mutation(
-            "proof-key-curve",
-            DPOP,
-            '        if jwk.get("crv") != "P-256":',
-            "        if False:",
-        ),
-        Mutation(
-            "proof-key-size",
-            DPOP,
-            '        if int.from_bytes(modulus, "big").bit_length() < MIN_RSA_BITS:',
-            "        if False:",
-        ),
-        Mutation(
-            "rsa-size-is-of-the-number-not-its-encoding",
-            DPOP,
-            '        if int.from_bytes(modulus, "big").bit_length() < MIN_RSA_BITS:',
-            "        if len(modulus) * 8 < MIN_RSA_BITS:",
-        ),
-        Mutation(
-            "rsa-numbers-have-no-leading-zero",
-            DPOP,
-            "        if modulus[0] == 0 or exponent[0] == 0:",
-            "        if False:",
-        ),
-        Mutation(
-            "ec-coordinates-are-the-curves-length",
-            DPOP,
-            "        if any(len(_number(jwk, member)) != P256_COORDINATE_BYTES for member"
-            ' in ("x", "y")):',
-            "        if False:",
-        ),
-        Mutation(
-            "key-numbers-are-canonical-base64url",
-            DPOP,
-            '    if base64.urlsafe_b64encode(raw).rstrip(b"=").decode() != value:',
-            "    if False:",
-            equivalent="the JOSE library refuses base64url that is not canonical when it imports "
-            "the key, so such a proof is refused either way, as unreadable. Kept so that one key "
-            "having one thumbprint does not rest on a library being strict.",
         ),
         Mutation(
             "proof-signature",
@@ -1283,20 +1407,20 @@ MUTATIONS: dict[str, list[Mutation]] = {
         ),
         Mutation(
             "binding-is-written-into-the-token",
-            "sts/tokens.py",
+            TOKENS,
             '        claims["cnf"] = {"jkt": record_.dpop_jkt}',
             "        pass",
         ),
         Mutation(
             "introspection-reports-the-binding",
-            "sts/tokens.py",
-            '        | ({"cnf": {"jkt": record_.dpop_jkt}} if record_.dpop_jkt is not None'
-            " else {})",
+            TOKENS,
+            '        | ({"cnf": {"jkt": record_.dpop_jkt}} if record_.dpop_jkt'
+            " is not None else {})",
             "        | {}",
         ),
         Mutation(
             "introspection-reports-the-token-type",
-            "sts/tokens.py",
+            TOKENS,
             '            "token_type": "DPoP" if record_.dpop_jkt else "Bearer",',
             '            "token_type": "Bearer",',
         ),
@@ -1316,19 +1440,23 @@ MUTATIONS: dict[str, list[Mutation]] = {
             "resource-checks-the-audience",
             RESOURCE_SERVER,
             '                "verify_nbf": False,\n'
-            '                "require": ["iss", "sub", "aud", "exp", "iat", "jti"],',
+            '                "require": ["iss", "sub", "aud", "exp", "iat",'
+            ' "jti"],',
             '                "verify_nbf": False,\n'
             '                "verify_aud": False,\n'
-            '                "require": ["iss", "sub", "aud", "exp", "iat", "jti"],',
+            '                "require": ["iss", "sub", "aud", "exp", "iat",'
+            ' "jti"],',
         ),
         Mutation(
             "resource-checks-the-issuer",
             RESOURCE_SERVER,
             '                "verify_nbf": False,\n'
-            '                "require": ["iss", "sub", "aud", "exp", "iat", "jti"],',
+            '                "require": ["iss", "sub", "aud", "exp", "iat",'
+            ' "jti"],',
             '                "verify_nbf": False,\n'
             '                "verify_iss": False,\n'
-            '                "require": ["iss", "sub", "aud", "exp", "iat", "jti"],',
+            '                "require": ["iss", "sub", "aud", "exp", "iat",'
+            ' "jti"],',
         ),
         Mutation(
             "resource-checks-expiry",
@@ -1431,8 +1559,8 @@ MUTATIONS: dict[str, list[Mutation]] = {
         Mutation(
             "resource-proof-age",
             RESOURCE_SERVER,
-            "        moment - PROOF_MAX_AGE_SECONDS - CLOCK_SKEW_SECONDS <= issued <="
-            " moment + CLOCK_SKEW_SECONDS",
+            "        moment - PROOF_MAX_AGE_SECONDS - CLOCK_SKEW_SECONDS <="
+            " issued <= moment + CLOCK_SKEW_SECONDS",
             "        True",
         ),
         Mutation(
@@ -1453,13 +1581,648 @@ MUTATIONS: dict[str, list[Mutation]] = {
             "    if replay_key in seen_proofs:",
             "    if False:",
         ),
+        Mutation(
+            "proof-critical-header",
+            DPOP,
+            "    if needs_an_extension(header):",
+            "    if False:",
+        ),
+    ],
+    "keys": [
+        Mutation(
+            "header-size",
+            JOSE,
+            "    max_header_length = 4096",
+            "    max_header_length = 512000",
+        ),
+        Mutation(
+            "unknown-header-is-ignored",
+            JOSE,
+            "SUPPORTED_SIGNING_ALGS), strict_check_header=False",
+            "SUPPORTED_SIGNING_ALGS), strict_check_header=True",
+        ),
+        Mutation(
+            "no-private-key",
+            JOSE,
+            "    if PRIVATE_JWK_MEMBERS & set(jwk):",
+            "    if False:",
+        ),
+        Mutation(
+            "key-fits-its-algorithm",
+            JOSE,
+            "    if alg is not None and kty != _KEY_TYPE_FOR_ALG.get(alg):",
+            "    if False:",
+        ),
+        Mutation(
+            "curve",
+            JOSE,
+            '        if jwk.get("crv") != "P-256":',
+            "        if False:",
+        ),
+        Mutation(
+            "rsa-minimum",
+            JOSE,
+            "        if bits < MIN_RSA_BITS:",
+            "        if False:",
+        ),
+        Mutation(
+            "rsa-size-is-of-the-number",
+            JOSE,
+            '        bits = int.from_bytes(modulus, "big").bit_length()',
+            "        bits = len(modulus) * 8",
+        ),
+        Mutation(
+            "rsa-maximum",
+            JOSE,
+            "        if bits > MAX_RSA_BITS:",
+            "        if False:",
+        ),
+        Mutation(
+            "rsa-no-leading-zero",
+            JOSE,
+            "            if raw[0] == 0:",
+            "            if False:",
+        ),
+        Mutation(
+            "ec-coordinate-length",
+            JOSE,
+            "            if len(_number(jwk, member)) != P256_COORDINATE_BYTES:",
+            "            if False:",
+        ),
+        Mutation(
+            "numbers-are-canonical-base64url",
+            JOSE,
+            '    if base64.urlsafe_b64encode(raw).rstrip(b"=").decode() != value:',
+            "    if False:",
+        ),
+        Mutation(
+            "typ-prefix",
+            JOSE,
+            '    return rest if prefix == "application" and rest and "/" not in rest else lowered',
+            "    return lowered",
+        ),
+        Mutation(
+            "b64-is-an-extension",
+            JOSE,
+            '    return "crit" in header or header.get("b64", True) is not True',
+            '    return "crit" in header',
+        ),
+        Mutation(
+            "kid-length",
+            CLIENTS,
+            "        if not isinstance(kid, str) or len(kid) > MAX_KID_LENGTH:",
+            "        if not isinstance(kid, str):",
+        ),
+        Mutation(
+            "use-is-signature",
+            CLIENTS,
+            '        if jwk.get("use", "sig") != "sig":',
+            "        if False:",
+        ),
+        Mutation(
+            "key-ops-verify",
+            CLIENTS,
+            '        if not isinstance(operations, list) or "verify" not in operations:',
+            "        if False:",
+        ),
+        Mutation(
+            "registered-alg",
+            CLIENTS,
+            "        if alg is not None and alg not in SUPPORTED_SIGNING_ALGS:",
+            "        if False:",
+        ),
+        Mutation(
+            "scope-syntax",
+            SCOPES,
+            "    if not all(is_scope_token(token) for token in tokens):",
+            "    if False:",
+        ),
+        Mutation(
+            "scope-separator",
+            SCOPES,
+            'value.split(" ")',
+            "value.split()",
+        ),
+    ],
+    "clientauth": [
+        Mutation(
+            "bool-is-not-a-date",
+            CLIENTAUTH,
+            "if isinstance(raw, bool) or not isinstance(raw, (int, float)):",
+            "if not isinstance(raw, (int, float)):",
+        ),
+        Mutation(
+            "exp-boundary",
+            CLIENTAUTH,
+            "    if exp <= now - skew:",
+            "    if exp < now - skew:",
+        ),
+        Mutation(
+            "exp-ignored",
+            CLIENTAUTH,
+            "    if exp <= now - skew:",
+            "    if False:",
+        ),
+        Mutation(
+            "exp-too-far",
+            CLIENTAUTH,
+            "    if exp > now + MAX_ASSERTION_LIFETIME + skew:",
+            "    if False:",
+        ),
+        Mutation(
+            "nbf",
+            CLIENTAUTH,
+            "        if nbf > now + skew:",
+            "        if False:",
+        ),
+        Mutation(
+            "iat-future",
+            CLIENTAUTH,
+            "        if iat > now + skew:",
+            "        if False:",
+        ),
+        Mutation(
+            "iat-lifetime",
+            CLIENTAUTH,
+            "        if exp - iat > MAX_ASSERTION_LIFETIME:",
+            "        if False:",
+        ),
+        Mutation(
+            "kid-fallback",
+            CLIENTAUTH,
+            '    raise InvalidClient("assertion_kid_unknown")',
+            "    return client.jwks.keys[0]",
+        ),
+        Mutation(
+            "alg-list",
+            CLIENTAUTH,
+            "        return jwt.decode(assertion, key, algorithms=[alg], registry=INBOUND).claims",
+            "        return jwt.decode(\n"
+            "            assertion, key,"
+            " algorithms=list(SUPPORTED_SIGNING_ALGS), registry=INBOUND\n"
+            "        ).claims",
+            equivalent=(
+                "the library takes the algorithm from the header, and `alg` is that same value,"
+                " already known to be in the list; a key of the other type is refused either way."
+                " Kept so that the call says what it means."
+            ),
+        ),
+        Mutation(
+            "type",
+            CLIENTAUTH,
+            "    if client_assertion_type != CLIENT_ASSERTION_TYPE:\n        raise",
+            "    if False:\n        raise",
+        ),
+        Mutation(
+            "size",
+            CLIENTAUTH,
+            '    if len(client_assertion.encode("utf-8", errors="ignore")) > MAX_ASSERTION_BYTES:',
+            "    if False:",
+        ),
+        Mutation(
+            "typ",
+            CLIENTAUTH,
+            '    if "typ" in header and media_type(header["typ"]) not in ACCEPTED_TYP:',
+            "    if False:",
+        ),
+        Mutation(
+            "alg-check",
+            CLIENTAUTH,
+            "    if alg not in SUPPORTED_SIGNING_ALGS:",
+            "    if False:",
+        ),
+        Mutation(
+            "kid-required",
+            CLIENTAUTH,
+            "    if not isinstance(kid, str) or not kid:",
+            "    if False:",
+        ),
+        Mutation(
+            "claims-required",
+            CLIENTAUTH,
+            "    if [c for c in _REQUIRED_CLAIMS if c not in unverified]:",
+            "    if False:",
+        ),
+        Mutation(
+            "iss-sub-type",
+            CLIENTAUTH,
+            "    if not isinstance(issuer_claim, str) or not isinstance(subject_claim, str):",
+            "    if False:",
+        ),
+        Mutation(
+            "iss-eq-sub",
+            CLIENTAUTH,
+            "    if issuer_claim != subject_claim:",
+            "    if False:",
+        ),
+        Mutation(
+            "client-id-param",
+            CLIENTAUTH,
+            "    if client_id is not None and client_id != issuer_claim:",
+            "    if False:",
+        ),
+        Mutation(
+            "dummy-unknown-client",
+            CLIENTAUTH,
+            "        _verify_against_dummy(client_assertion, alg)\n"
+            '        raise InvalidClient("client_unknown_or_inactive")',
+            '        raise InvalidClient("client_unknown_or_inactive")',
+        ),
+        Mutation(
+            "dummy-unknown-kid",
+            CLIENTAUTH,
+            "        _verify_against_dummy(client_assertion, alg)\n        raise\n",
+            "        raise\n",
+        ),
+        Mutation(
+            "recheck-verified",
+            CLIENTAUTH,
+            '    if verified.get("iss") != issuer_claim or verified.get("sub") != issuer_claim:',
+            "    if False:",
+            equivalent=(
+                "both readings are of the same bytes, by the same JSON parser. Kept so that nothing"
+                " read before the signature was checked is relied on after it."
+            ),
+        ),
+        Mutation(
+            "jti-shape",
+            CLIENTAUTH,
+            "    if not isinstance(jti, str) or not jti:",
+            "    if False:",
+        ),
+        Mutation(
+            "jti-length",
+            CLIENTAUTH,
+            "    if len(jti) > MAX_JTI_LENGTH:",
+            "    if False:",
+        ),
+        Mutation(
+            "retain-skew",
+            CLIENTAUTH,
+            "    retain_until = exp + timedelta(seconds=settings.clock_skew_seconds)",
+            "    retain_until = exp",
+        ),
+        Mutation(
+            "replay",
+            CLIENTAUTH,
+            "    if not first_use:",
+            "    if False:",
+        ),
+        Mutation(
+            "replay-full",
+            CLIENTAUTH,
+            '        raise TemporarilyUnavailable("replay_cache_full") from exc',
+            "        first_use = True",
+        ),
+        Mutation(
+            "boundary-500",
+            CLIENTAUTH,
+            '        raise InvalidClient("assertion_processing_error") from exc',
+            "        raise",
+        ),
+        Mutation(
+            "claimed-id-logged",
+            CLIENTAUTH,
+            "        exc.claimed_client_id = issuer_claim",
+            "        pass",
+        ),
+        Mutation(
+            "critical-header",
+            CLIENTAUTH,
+            "    if needs_an_extension(header):",
+            "    if False:",
+        ),
+        Mutation(
+            "exp-after-iat",
+            CLIENTAUTH,
+            "        if exp <= iat:",
+            "        if False:",
+        ),
+    ],
+    "tokens": [
+        Mutation(
+            "duplicate-jti",
+            TOKENS,
+            "            if token.jti in self._tokens:",
+            "            if False:",
+        ),
+        Mutation(
+            "parent-missing-closed",
+            TOKENS,
+            "                current = self._tokens.get(current.parent_jti)\n"
+            "            return False",
+            "                current = self._tokens.get(current.parent_jti)\n"
+            "            return True",
+        ),
+        Mutation(
+            "revoked-twice",
+            TOKENS,
+            "            if record_ is None or record_.revoked_at is not None:",
+            "            if record_ is None:",
+        ),
+        Mutation(
+            "empty-scope",
+            TOKENS,
+            "    if not requested.strip():",
+            "    if False:",
+        ),
+        Mutation(
+            "scope-chars",
+            TOKENS,
+            '    if granted is None:\n        raise InvalidScope("scope contains',
+            "    if granted is None:\n"
+            "        granted = frozenset(requested.split())\n"
+            "    if False:\n"
+            '        raise InvalidScope("scope contains',
+        ),
+        Mutation(
+            "scope-subset",
+            TOKENS,
+            "    if unknown:",
+            "    if False:",
+        ),
+        Mutation(
+            "no-audiences",
+            TOKENS,
+            "    if not allowed:",
+            "    if False:",
+        ),
+        Mutation(
+            "several-need-resource",
+            TOKENS,
+            "        if len(allowed) == 1:",
+            "        if True:",
+        ),
+        Mutation(
+            "unknown-resource",
+            TOKENS,
+            "    if resource not in allowed:",
+            "    if False:",
+        ),
+        Mutation(
+            "child-outlives",
+            TOKENS,
+            "    expires_at = min(expires_at, subject.expires_at)",
+            "    pass",
+        ),
+        Mutation(
+            "child-expired",
+            TOKENS,
+            "    if expires_at <= now:\n        raise InvalidSubjectToken",
+            "    if False:\n        raise InvalidSubjectToken",
+        ),
+        Mutation(
+            "parent-link",
+            TOKENS,
+            "        parent_jti=subject.jti,",
+            "        parent_jti=None,",
+        ),
+        Mutation(
+            "cnf-in-token",
+            TOKENS,
+            '        claims["cnf"] = {"jkt": record_.dpop_jkt}',
+            "        pass",
+        ),
+        Mutation(
+            "chainhash-in-token",
+            TOKENS,
+            '        claims["chain_hash"] = record_.chain_hash',
+            "        pass",
+        ),
+        Mutation(
+            "act-in-token",
+            TOKENS,
+            '        claims["act"] = record_.act_chain',
+            "        pass",
+        ),
+        Mutation(
+            "lookup-typ",
+            TOKENS,
+            '    if decoded.header.get("typ") != ACCESS_TOKEN_TYP:',
+            "    if False:",
+        ),
+        Mutation(
+            "lookup-iss",
+            TOKENS,
+            '    if claims.get("iss") != settings.issuer:',
+            "    if False:",
+        ),
+        Mutation(
+            "introspect-parent-chain",
+            TOKENS,
+            "    if record_ is None or not store.is_active(record_.jti, now):",
+            "    if record_ is None or not record_.is_active_at(now):",
+        ),
+        Mutation(
+            "introspect-dpop-type",
+            TOKENS,
+            '"DPoP" if record_.dpop_jkt else "Bearer"',
+            '"Bearer"',
+        ),
+        Mutation(
+            "an-ancestor-is-kept",
+            TOKENS,
+            "        holding.ends.remove(record_.jti)\n"
+            "        holding.ancestors.add(record_.jti, record_.expires_at)\n"
+            "        self._ends.remove(record_.jti)",
+            "        holding.ancestors.add(record_.jti, record_.expires_at)",
+        ),
+        Mutation(
+            "an-expired-ancestor-stops-counting",
+            TOKENS,
+            "            self._uncounted.add(jti)\n            holding.counted -= 1",
+            "            self._uncounted.add(jti)",
+        ),
+        Mutation(
+            "an-ancestor-counts-again-when-free",
+            TOKENS,
+            "            self._uncounted.discard(record_.jti)\n            holding.counted += 1",
+            "            self._uncounted.discard(record_.jti)",
+        ),
+        Mutation(
+            "only-expired-records-go",
+            EXPIRY,
+            "        while self._heap and self._heap[0][0] <= now:",
+            "        while self._heap:",
+        ),
+        Mutation(
+            "per-client-quota",
+            TOKENS,
+            "        if holding is None or holding.counted < self._max_per_client:",
+            "        if True:",
+        ),
+        Mutation(
+            "store-limit",
+            TOKENS,
+            "            if len(self._tokens) < self._max:\n                return",
+            "            if True:\n                return",
+        ),
+        Mutation(
+            "own-room-comes-from-own-records",
+            TOKENS,
+            "            if (jti := holding.ends.pop_expired(now)) is None:",
+            "            if (jti := self._ends.pop_expired(now)) is None:",
+        ),
+        Mutation(
+            "own-room-is-looked-for-again",
+            TOKENS,
+            "        while True:\n            self._make_room_in_quota_locked(client_id, now)\n",
+            "        self._make_room_in_quota_locked(client_id, now)\n        while True:\n",
+        ),
+        Mutation(
+            "not-dated-before-its-parent",
+            TOKENS,
+            "    return max(now, subject.issued_at)",
+            "    return now",
+        ),
+        Mutation(
+            "a-reused-jti-has-one-expiry",
+            "sts/replay.py",
+            "                self._expiring.remove(key)\n                self._uncount_locked(key)",
+            "                self._uncount_locked(key)",
+        ),
+        Mutation(
+            "parent-has-to-be-recorded",
+            TOKENS,
+            "                if parent is None:\n                    raise",
+            "                if False:\n                    raise",
+        ),
+        Mutation(
+            "removed-keys-leave-the-heap",
+            EXPIRY,
+            "        if len(self._heap) > 2 * len(self._until) + _MIN_COMPACT:",
+            "        if False:",
+        ),
+        Mutation(
+            "a-key-has-one-expiry",
+            EXPIRY,
+            "            if self._until.get(key) == until:\n                del",
+            "            if key in self._until:\n                del",
+        ),
+    ],
+    "http": [
+        Mutation(
+            "repeated-header",
+            APP,
+            "        if repeated:\n            refusal",
+            "        if False:\n            refusal",
+        ),
+        Mutation(
+            "repeated-parameter",
+            APP,
+            "    if repeated:\n        raise",
+            "    if False:\n        raise",
+        ),
+        Mutation(
+            "parameter-count",
+            APP,
+            "    if keys.total() > MAX_PARAMETERS:",
+            "    if False:",
+        ),
+        Mutation(
+            "one-authentication-method",
+            APP,
+            "    if methods > 1:",
+            "    if False:",
+        ),
+        Mutation(
+            "authorization-header-is-answered",
+            APP,
+            "    if authorization is not None:\n        raise",
+            "    if False:\n        raise",
+        ),
+        Mutation(
+            "client-secret-is-answered",
+            APP,
+            '    if "client_secret" in keys:',
+            "    if False:",
+        ),
+        Mutation(
+            "grant-type-missing",
+            APP,
+            "        if not grant_type:",
+            "        if False:",
+        ),
+        Mutation(
+            "token-missing",
+            APP,
+            "        if not token:\n            raise",
+            "        if False:\n            raise",
+        ),
+        Mutation(
+            "head",
+            APP,
+            '_READ = ["GET", "HEAD"]',
+            '_READ = ["GET"]',
+        ),
+        Mutation(
+            "description-charset",
+            ERRORS,
+            '    return _NOT_ALLOWED_IN_DESCRIPTION.sub("?", text.replace(\'"\', "\'"))',
+            "    return text",
+        ),
+        Mutation(
+            "challenge-scheme-is-a-token",
+            ERRORS,
+            'token if re.fullmatch(r"[A-Za-z0-9-]{1,32}", token) else "Basic"',
+            "token",
+        ),
+        Mutation(
+            "unknown-setting-is-reported",
+            APP,
+            "        for name, meant in unknown_variables().items():",
+            "        for name, meant in dict[str, str]().items():",
+        ),
+        Mutation(
+            "dotenv-names-are-read-too",
+            CONFIG,
+            "    if Path(env_file).is_file():",
+            "    if False:",
+        ),
+        Mutation(
+            "configuration-error-is-one-line",
+            APP,
+            "    except (ValueError, SettingsError) as exc:",
+            "    except ZeroDivisionError as exc:",
+        ),
+        Mutation(
+            "issuer-characters",
+            CONFIG,
+            "        if any(ch.isspace() or not ch.isprintable() for ch in self.issuer):",
+            "        if False:",
+        ),
+        Mutation(
+            "issuer-bare-question-mark",
+            CONFIG,
+            '        if "?" in raw or "#" in raw:',
+            "        if parsed.query or parsed.fragment:",
+        ),
+        Mutation(
+            "audience-is-not-this-server",
+            CONFIG,
+            "            if _comparable(audience) in reserved:",
+            "            if audience in {self.issuer, self.token_endpoint}:",
+        ),
+        Mutation(
+            "audience-characters",
+            CONFIG,
+            "            if any(ch.isspace() or not ch.isprintable() for ch in audience):",
+            "            if False:",
+        ),
+        Mutation(
+            "audience-fragment",
+            CONFIG,
+            '            if "#" in audience:',
+            "            if False:",
+        ),
     ],
 }
 
 TEST_PATHS: dict[str, list[str]] = {
     "verifier": [
-        "tests/unit/test_verifier.py",
         "tests/unit/test_verifier_checks.py",
+        "tests/unit/test_verifier_inputs.py",
+        "tests/unit/test_verifier.py",
         "tests/unit/test_verifier_audit.py",
         "tests/unit/test_verifier_binding.py",
         "tests/negative/test_properties.py",
@@ -1468,10 +2231,12 @@ TEST_PATHS: dict[str, list[str]] = {
     ],
     "delegation": [
         "tests/negative/test_hop_proof.py",
+        "tests/negative/test_request_contract.py",
         "tests/negative/test_entitlements.py",
         "tests/negative/test_client_auth_attacks.py",
         "tests/negative/test_server_hardening.py",
         "tests/unit/test_verifier.py",
+        "tests/interop/test_server_verifier_agreement.py",
     ],
     "exchange": [
         "tests/negative/test_hop_proof.py",
@@ -1498,6 +2263,39 @@ TEST_PATHS: dict[str, list[str]] = {
         "tests/negative/test_server_hardening.py",
         "tests/negative/test_audit_log.py",
         "tests/unit/test_issuance.py",
+        "tests/unit/test_token_retention.py",
+    ],
+    "keys": [
+        "tests/unit/test_keys_and_headers.py",
+        "tests/unit/test_clients.py",
+        "tests/negative/test_request_contract.py",
+        "tests/negative/test_dpop.py",
+    ],
+    "clientauth": [
+        "tests/negative/test_client_auth_attacks.py",
+        "tests/negative/test_request_contract.py",
+        "tests/negative/test_server_hardening.py",
+        "tests/unit/test_token_endpoint.py",
+    ],
+    "tokens": [
+        "tests/unit/test_token_retention.py",
+        "tests/unit/test_tokens.py",
+        "tests/unit/test_issuance.py",
+        "tests/negative/test_token_attacks.py",
+        "tests/negative/test_exchange_attacks.py",
+        "tests/unit/test_exchange.py",
+        "tests/negative/test_dpop.py",
+        "tests/negative/test_token_verification.py",
+        "tests/negative/test_exchange_guards.py",
+        "tests/negative/test_request_contract.py",
+        "tests/unit/test_replay.py",
+    ],
+    "http": [
+        "tests/unit/test_startup.py",
+        "tests/negative/test_request_contract.py",
+        "tests/negative/test_token_attacks.py",
+        "tests/negative/test_server_hardening.py",
+        "tests/unit/test_config.py",
     ],
 }
 
@@ -1551,84 +2349,100 @@ def _pytest(workdir: Path, tests: list[str]) -> subprocess.CompletedProcess[str]
 PASSED, TESTS_FAILED = 0, 1
 
 
-def run(targets: list[str]) -> int:
-    survivors: list[str] = []
-    equivalents: list[tuple[str, str]] = []
-    total = 0
-    with tempfile.TemporaryDirectory(prefix="sts-mutate-") as tmp:
-        work = Path(tmp)
-        _copy_project(work)
+def _apply(work: Path, mutation: Mutation, tests: list[str]) -> tuple[str, str]:
+    """Try one mutation in a copy. Returns a verdict and what to print."""
+    source_path = work / mutation.path
+    original = source_path.read_text(encoding="utf-8")
+    if mutation.old not in original:
+        return "stale", "STRING NOT FOUND - mutation is stale"
+    source_path.write_text(original.replace(mutation.old, mutation.new, 1), encoding="utf-8")
+    try:
+        proc = _pytest(work, tests)
+    finally:
+        source_path.write_text(original, encoding="utf-8")
 
-        for target in targets:
-            mutations = MUTATIONS[target]
-            tests = TEST_PATHS[target]
-            print(f"\n=== {target} ({len(mutations)} mutations) ===", flush=True)
+    if proc is None:
+        return "timeout", f"TIMED OUT after {RUN_TIMEOUT_SECONDS}s"
+    if proc.returncode not in (PASSED, TESTS_FAILED):
+        return "broken run", f"BROKEN RUN (pytest exit {proc.returncode})"
+    if proc.returncode == TESTS_FAILED:
+        first = next(
+            (
+                line.split("::", 1)[1].split(" ", 1)[0]
+                for line in proc.stdout.splitlines()
+                if line.startswith(("FAILED", "ERROR")) and "::" in line
+            ),
+            "",
+        )
+        if mutation.equivalent:
+            # The label said no test could notice. One did, so the label is
+            # wrong, and it would hide the day the test stops noticing.
+            return "wrongly labelled", f"killed by {first}, but labelled equivalent"
+        return "killed", f"killed by {first}" if first else "killed"
+    if mutation.equivalent:
+        return "equivalent", "equivalent (documented)"
+    return "survived", "SURVIVED"
 
-            baseline = _pytest(work, tests)
-            if baseline is None or baseline.returncode != PASSED:
+
+def run(targets: list[str], jobs: int) -> int:
+    results: list[tuple[str, Mutation, str]] = []
+    with (
+        tempfile.TemporaryDirectory(prefix="sts-mutate-", ignore_cleanup_errors=True) as tmp,
+        ThreadPoolExecutor(jobs) as pool,
+    ):
+        # One copy of the project for each run that happens at the same time:
+        # two mutations in one copy would be tested together.
+        copies: Queue[Path] = Queue()
+        for number in range(jobs):
+            _copy_project(Path(tmp) / str(number))
+            copies.put(Path(tmp) / str(number))
+
+        def in_a_copy(target: str, mutation: Mutation | None) -> tuple[str, str]:
+            work = copies.get()
+            try:
+                if mutation is not None:
+                    return _apply(work, mutation, TEST_PATHS[target])
+                baseline = _pytest(work, TEST_PATHS[target])
+                if baseline is not None and baseline.returncode == PASSED:
+                    return "passed", ""
+                return "failed", baseline.stdout[-1500:] if baseline else "  (timed out)"
+            finally:
+                copies.put(work)
+
+        for target, (verdict, output) in zip(
+            targets, pool.map(lambda name: in_a_copy(name, None), targets), strict=True
+        ):
+            if verdict != "passed":
                 print(
-                    "  the unmutated tests do not pass, so no mutation result would mean "
-                    "anything:\n" + (baseline.stdout[-1500:] if baseline else "  (timed out)"),
+                    f"{target}: the unmutated tests do not pass, so no mutation result would "
+                    f"mean anything:\n{output}",
                     file=sys.stderr,
                 )
                 return 2
 
-            for mutation in mutations:
-                total += 1
-                source_path = work / mutation.path
-                original = source_path.read_text(encoding="utf-8")
-                if mutation.old not in original:
-                    print(
-                        f"  {mutation.name:34} STRING NOT FOUND - mutation is stale",
-                        flush=True,
-                    )
-                    survivors.append(f"{target}/{mutation.name} (stale)")
-                    continue
+        work_list = [(target, mutation) for target in targets for mutation in MUTATIONS[target]]
+        heading = ""
+        for (target, mutation), (verdict, shown) in zip(
+            work_list, pool.map(lambda item: in_a_copy(*item), work_list), strict=True
+        ):
+            if target != heading:
+                heading = target
+                print(f"\n=== {target} ({len(MUTATIONS[target])} mutations) ===", flush=True)
+            print(f"  {mutation.name:44} {shown}", flush=True)
+            results.append((target, mutation, verdict))
 
-                source_path.write_text(
-                    original.replace(mutation.old, mutation.new, 1), encoding="utf-8"
-                )
-                try:
-                    proc = _pytest(work, tests)
-                finally:
-                    source_path.write_text(original, encoding="utf-8")
-
-                if proc is None:
-                    print(f"  {mutation.name:34} TIMED OUT after {RUN_TIMEOUT_SECONDS}s")
-                    survivors.append(f"{target}/{mutation.name} (timeout)")
-                    continue
-                if proc.returncode not in (PASSED, TESTS_FAILED):
-                    print(
-                        f"  {mutation.name:34} BROKEN RUN (pytest exit {proc.returncode})",
-                        flush=True,
-                    )
-                    survivors.append(f"{target}/{mutation.name} (broken run)")
-                    continue
-
-                if proc.returncode == TESTS_FAILED:
-                    first = next(
-                        (
-                            line.split("::", 1)[1].split(" ", 1)[0]
-                            for line in proc.stdout.splitlines()
-                            if line.startswith(("FAILED", "ERROR")) and "::" in line
-                        ),
-                        "",
-                    )
-                    status = f"killed by {first}" if first else "killed"
-                elif mutation.equivalent:
-                    status = "equivalent (documented)"
-                    equivalents.append((f"{target}/{mutation.name}", mutation.equivalent))
-                else:
-                    status = "SURVIVED"
-                    survivors.append(f"{target}/{mutation.name}")
-                print(f"  {mutation.name:34} {status}", flush=True)
-
-    killed = total - len(survivors) - len(equivalents)
-    print(f"\n{killed}/{total} mutations killed, {len(equivalents)} equivalent")
+    killed = sum(verdict == "killed" for _, _, verdict in results)
+    equivalents = [(t, m) for t, m, verdict in results if verdict == "equivalent"]
+    survivors = [
+        f"{t}/{m.name}" + ("" if verdict == "survived" else f" ({verdict})")
+        for t, m, verdict in results
+        if verdict not in ("killed", "equivalent")
+    ]
+    print(f"\n{killed}/{len(results)} mutations killed, {len(equivalents)} equivalent")
     if equivalents:
         print("\nEQUIVALENT - redundant checks, demonstrated not merely assumed:")
-        for name, reason in equivalents:
-            print(f"  - {name}\n      {reason}")
+        for target, mutation in equivalents:
+            print(f"  - {target}/{mutation.name}\n      {mutation.equivalent}")
     if survivors:
         print("\nSURVIVORS - these protections have no test behind them:")
         for name in survivors:
@@ -1639,8 +2453,14 @@ def run(targets: list[str]) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run mutation tests on a copy of the project.")
     parser.add_argument("targets", nargs="*", choices=list(MUTATIONS), default=None)
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=max(1, min(4, (os.cpu_count() or 1) // 2)),
+        help="how many mutations to try at once (default: half the processors, at most 4)",
+    )
     args = parser.parse_args()
-    return run(args.targets or list(MUTATIONS))
+    return run(args.targets or list(MUTATIONS), max(1, args.jobs))
 
 
 if __name__ == "__main__":

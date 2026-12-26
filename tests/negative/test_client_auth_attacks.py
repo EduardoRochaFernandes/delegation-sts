@@ -443,7 +443,7 @@ def test_wrong_assertion_type_is_refused(registered_client, settings, registry, 
                 jti_cache=jti_cache,
                 settings=settings,
             )
-        assert exc_info.value.error == "invalid_request"
+        assert exc_info.value.error == "invalid_client"
 
 
 def test_a_full_replay_cache_refuses_rather_than_authenticating(
@@ -748,3 +748,86 @@ def test_a_known_client_with_an_unknown_kid_also_pays_for_a_verification(
 
     assert exc_info.value.reason_code == "assertion_kid_unknown"
     assert calls == ["ES256"], "an unknown kid skipped the dummy verification"
+
+
+def test_an_assertion_is_dead_at_the_very_end_of_the_tolerance(
+    registered_client, settings, registry, jti_cache
+) -> None:
+    """The same instant at which the replay cache forgets it: accepted then, it
+    could be used twice."""
+    ends = datetime.now(UTC).replace(microsecond=0)
+    assertion = registered_client.assertion(
+        settings, claims={"iat": OMIT, "exp": int(ends.timestamp())}
+    )
+    late = ends + timedelta(seconds=settings.clock_skew_seconds)
+
+    def at(now: datetime):
+        return authenticate_client(
+            client_assertion=assertion,
+            client_assertion_type=CLIENT_ASSERTION_TYPE,
+            registry=registry,
+            jti_cache=jti_cache,
+            settings=settings,
+            now=now,
+        )
+
+    with pytest.raises(OAuthError) as exc_info:
+        at(late)
+    assert exc_info.value.reason_code == "assertion_expired"
+    assert at(late - timedelta(seconds=1)).client_id == registered_client.client_id
+
+
+def test_the_lifetime_is_counted_from_when_the_client_says_it_signed(
+    registered_client, settings, registry, jti_cache
+) -> None:
+    """Twenty minutes old with a minute to go: `exp` alone looks reasonable."""
+    now = int(datetime.now(UTC).timestamp())
+    _expect(
+        registered_client,
+        settings,
+        registry,
+        jti_cache,
+        "assertion_lifetime_too_long",
+        claims={"iat": now - 1200, "exp": now + 60},
+    )
+
+
+@pytest.mark.parametrize("name", [5, ["agent-1"], {"id": "agent-1"}, None, True])
+def test_an_identity_that_is_not_a_string_is_refused_as_that(
+    registered_client, settings, registry, jti_cache, name
+) -> None:
+    _expect(
+        registered_client,
+        settings,
+        registry,
+        jti_cache,
+        "assertion_iss_sub_type",
+        claims={"iss": name, "sub": name},
+    )
+
+
+@pytest.mark.parametrize("jti", ["", 5, None, ["a"], {}])
+def test_an_identifier_that_is_not_a_string_is_refused_as_that(
+    registered_client, settings, registry, jti_cache, jti
+) -> None:
+    _expect(
+        registered_client,
+        settings,
+        registry,
+        jti_cache,
+        "assertion_jti_invalid",
+        claims={"jti": jti},
+    )
+
+
+def test_a_failure_nobody_foresaw_is_a_failed_authentication(
+    registered_client, settings, registry, jti_cache, monkeypatch
+) -> None:
+    """Every malformed input known so far is refused by a check of its own. This
+    is for the one that is not known: it must not be a 500 of another shape."""
+
+    def broken(client_id: str) -> None:
+        raise RuntimeError("something else entirely")
+
+    monkeypatch.setattr(registry, "get", broken)
+    _expect(registered_client, settings, registry, jti_cache, "assertion_processing_error")

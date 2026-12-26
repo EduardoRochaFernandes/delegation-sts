@@ -5,17 +5,24 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "delegation-sts"
-version = "0.8.0"
+version = "0.9.0"
 description = "A Security Token Service for non-human identities, with a verifiable delegation chain."
 requires-python = ">=3.12"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 dependencies = [
-    "fastapi>=0.115",
+    # These floors are installed and tested as they are, by the `minimum` job in
+    # CI. They used to be guesses, and the server did not import with them.
+    "fastapi>=0.116",
+    "starlette>=0.46",
     "uvicorn[standard]>=0.32",
     "cryptography>=44",
-    "joserfc>=1.0",
+    # Before 1.6.4 it wrote about one EC key in 128 with a coordinate a byte short,
+    # which RFC 7518 s6.2.1.2 does not allow and other libraries refuse.
+    "joserfc>=1.6.4",
+    "pydantic>=2.9",
     "pydantic-settings>=2.6",
+    "python-dotenv>=1.0",
     # The offline verifier deliberately uses a different JOSE library from the
     # server, so a shared bug cannot cancel itself out. It is a shipped package,
     # so this is a runtime dependency, not a development one.
@@ -37,7 +44,10 @@ dev = [
     "pytest-timeout>=2.3",
     "httpx>=0.28",
     "hypothesis>=6.120",
-    "ruff>=0.8",
+    "mypy>=1.18",
+    # An exact version: a formatter that changes its mind between two machines
+    # fails the gate on code nobody touched.
+    "ruff==0.17.8",
 ]
 
 # Only the server and the verifier are installable packages. Without this,
@@ -67,6 +77,11 @@ filterwarnings = [
     "ignore:Using `httpx` with `starlette.testclient` is deprecated:DeprecationWarning",
     "ignore:Using `httpx` with `starlette.testclient` is deprecated",
 ]
+
+[tool.mypy]
+strict = true
+files = ["sts", "verifier", "demo", "tools"]
+python_version = "3.12"
 
 [tool.ruff]
 line-length = 100

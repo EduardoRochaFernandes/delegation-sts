@@ -274,10 +274,10 @@ def test_under_a_real_supervisor_it_answers_503_instead_of_restarting_for_ever(t
                 os.killpg(server.pid, signal.SIGTERM)
             server.wait(timeout=20)
 
-    assert answer is not None, log.read_text(encoding="utf-8")[-2000:]
+    assert answer is not None, log.read_text(encoding="utf-8", errors="replace")[-2000:]
     assert answer.status_code == 503
     assert answer.json()["error"] == "temporarily_unavailable"
     assert still_running
-    written = log.read_text(encoding="utf-8")
+    written = log.read_text(encoding="utf-8", errors="replace")
     assert "STS is NOT serving" in written
     assert "Traceback" not in written

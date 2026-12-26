@@ -26,7 +26,6 @@ from fastapi.testclient import TestClient
 from sts.app import create_app
 from sts.clients import ClientRegistry
 from sts.config import TOKEN_EXCHANGE_GRANT, Settings
-from sts.delegation import AssertionStore
 from sts.evidence import build_bundle, trusted_keys_from_registry
 from sts.keystore import KeyStore
 from sts.metadata import ACCESS_TOKEN_TYPE
@@ -55,7 +54,7 @@ class World:
     def __init__(self, settings: dict[str, Any] | None = None, **entries: dict[str, Any]) -> None:
         self.parties = {name: RegisteredClient(client_id=name) for name in self.DEFAULTS}
         self.keystore = KeyStore()
-        self.tokens, self.assertions = TokenStore(), AssertionStore()
+        self.tokens = TokenStore()
         self._open(settings, entries)
 
     def _open(self, settings: dict[str, Any] | None, entries: dict[str, dict[str, Any]]) -> None:
@@ -80,7 +79,6 @@ class World:
                 keystore=self.keystore,
                 registry=self.registry,
                 token_store=self.tokens,
-                assertion_store=self.assertions,
             )
         )
 
@@ -93,7 +91,7 @@ class World:
         ask what an already-issued token is still good for.)"""
         again = World.__new__(World)
         again.parties, again.keystore = self.parties, self.keystore
-        again.tokens, again.assertions = self.tokens, self.assertions
+        again.tokens = self.tokens
         again._open(settings, entries)
         return again
 
@@ -462,7 +460,6 @@ def _bound_chain() -> tuple[World, dict[str, Any], dict[str, Any], tuple[str, st
     bundle = build_bundle(
         claims_of(t3)["jti"],
         store=world.tokens,
-        assertion_store=world.assertions,
         registry=world.registry,
         settings=world.settings,
     )

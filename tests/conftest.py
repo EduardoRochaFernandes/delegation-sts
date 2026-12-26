@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from joserfc import jwt
+from joserfc import jws, jwt
 from joserfc.jwk import ECKey, RSAKey
 
 from sts.app import create_app
@@ -37,6 +39,27 @@ OMIT = object()
 RESOURCE = "https://api.example.com/inventory"
 SECOND_RESOURCE = "https://api.example.com/orders"
 THIRD_RESOURCE = "https://api.example.com/billing"
+
+
+def sign_by_hand(header: dict[str, Any], claims: dict[str, Any], key: ECKey | RSAKey) -> str:
+    """A JWT with a genuine signature over a header the JOSE library would
+    refuse to write: a ``crit``, a member it does not know."""
+    signer = jws.JWSRegistry.algorithms["ES256" if isinstance(key, ECKey) else "RS256"]
+    signed = b".".join(
+        base64.urlsafe_b64encode(json.dumps(part).encode()).rstrip(b"=")
+        for part in (header, claims)
+    )
+    signature = base64.urlsafe_b64encode(signer.sign(signed, key)).rstrip(b"=")
+    return (signed + b"." + signature).decode()
+
+
+def with_header(token: str, key: ECKey | RSAKey, **header: Any) -> str:
+    """The same JWT, signed again with these header members added or replaced."""
+    head, payload = (
+        json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+        for part in token.split(".")[:2]
+    )
+    return sign_by_hand(head | header, payload, key)
 
 
 class RegisteredClient:

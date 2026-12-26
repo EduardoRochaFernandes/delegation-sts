@@ -35,21 +35,18 @@ which belongs to somebody else.
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
 from urllib.parse import urlsplit
 
 from joserfc import jwt
-from joserfc.jwk import ECKey, RSAKey
-from joserfc.jws import JWSRegistry, extract_compact
+from joserfc.jws import extract_compact
 
 from .config import SUPPORTED_SIGNING_ALGS, Settings
 from .errors import OAuthError, TemporarilyUnavailable
-from .keystore import PRIVATE_JWK_MEMBERS
+from .jose import InboundJWS, UnusableKey, media_type, needs_an_extension, read_public_key
 from .replay import MAX_JTI_LENGTH, JtiCache, ReplayCacheFull
 
 #: RFC 9449 s4.2: the ``typ`` of a DPoP proof.
@@ -61,34 +58,16 @@ DPOP_NAMESPACE = "dpop:"
 #: The token type of a sender-constrained access token (RFC 9449 s5).
 DPOP_TOKEN_TYPE = "DPoP"  # noqa: S105 - a token type name, not a secret
 
-#: Smallest RSA modulus accepted for a proof key, as for a client key.
-MIN_RSA_BITS = 2048
-
-#: Length of a P-256 coordinate (RFC 7518 s6.2.1.2).
-P256_COORDINATE_BYTES = 32
-
-#: The key type each accepted algorithm needs. A proof whose ``alg`` and ``jwk``
-#: disagree is refused before any signature is looked at.
-_KEY_TYPE_FOR_ALG = {"ES256": "EC", "RS256": "RSA"}
-
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 
 
-class _ProofRegistry(JWSRegistry):
-    """The JOSE library's size limits, set for a proof.
+class _ProofJWS(InboundJWS):
+    """The limits for a JWT from outside, with a smaller body: four short claims."""
 
-    Its default allows 512 bytes of header, which is right for a JWT that names
-    its key and wrong for one that carries it: an RSA public key alone is
-    longer. With the default, every RS256 proof was refused as malformed.
-    """
-
-    # A header with one public key in it: an RSA-4096 one is under 1 KiB.
-    max_header_length = 4096
-    # Four short claims. Nothing a client needs to say in a proof is longer.
     max_payload_length = 2048
 
 
-_PROOFS = _ProofRegistry(algorithms=list(SUPPORTED_SIGNING_ALGS))
+_PROOFS = _ProofJWS(algorithms=list(SUPPORTED_SIGNING_ALGS), strict_check_header=False)
 
 
 class InvalidDPoPProof(OAuthError):
@@ -162,62 +141,6 @@ def _same_target(claimed: str, endpoint: str) -> bool:
     return wanted is not None and parts(claimed) == wanted
 
 
-def _number(jwk: dict[str, Any], member: str) -> bytes:
-    """One of a key's numbers, in the only encoding it may have.
-
-    RFC 7518 s6.2.1.2, s6.3.1.1: base64url of the big-endian bytes, of the
-    curve's length for a coordinate and with no leading zero byte for an RSA
-    number. A key has one such encoding, and the thumbprint is a hash of these
-    strings as written (RFC 7638), so anything else is refused: with a padded
-    modulus one key had many thumbprints, and a 512-bit modulus padded with
-    zeros to 256 bytes measured as 2048.
-    """
-    value = jwk.get(member)
-    if not isinstance(value, str) or not value:
-        raise _refuse("dpop_jwk_unreadable")
-    try:
-        raw = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
-    except (ValueError, TypeError) as exc:
-        raise _refuse("dpop_jwk_unreadable", exc) from exc
-    if base64.urlsafe_b64encode(raw).rstrip(b"=").decode() != value:
-        raise _refuse("dpop_jwk_not_canonical")
-    return raw
-
-
-def _proof_key(jwk: Any, alg: str) -> ECKey | RSAKey:
-    """The public key carried in the proof's header, or a refusal."""
-    if not isinstance(jwk, dict):
-        raise _refuse("dpop_jwk_missing")
-    # RFC 9449 s4.3, check 7. Checked on the JSON, before any library sees it.
-    if PRIVATE_JWK_MEMBERS & set(jwk):
-        raise _refuse("dpop_jwk_private")
-    kty = jwk.get("kty")
-    if kty != _KEY_TYPE_FOR_ALG.get(alg):
-        raise _refuse("dpop_jwk_alg_mismatch")
-    # Everything about the key's size and shape is decided here, on the JSON,
-    # before the library is handed it: the library *warns* about a small
-    # modulus, and what a warning does is the caller's configuration.
-    if kty == "EC":
-        if jwk.get("crv") != "P-256":
-            raise _refuse("dpop_jwk_curve")
-        if any(len(_number(jwk, member)) != P256_COORDINATE_BYTES for member in ("x", "y")):
-            raise _refuse("dpop_jwk_not_canonical")
-    else:
-        modulus, exponent = _number(jwk, "n"), _number(jwk, "e")
-        if modulus[0] == 0 or exponent[0] == 0:
-            raise _refuse("dpop_jwk_not_canonical")
-        # The size of the number, not of its encoding.
-        if int.from_bytes(modulus, "big").bit_length() < MIN_RSA_BITS:
-            raise _refuse("dpop_jwk_too_small")
-    try:
-        key: ECKey | RSAKey = ECKey.import_key(jwk) if kty == "EC" else RSAKey.import_key(jwk)
-    except Exception as exc:  # noqa: BLE001 - any failure to read the key
-        raise _refuse("dpop_jwk_unreadable", exc) from exc
-    if key.is_private:
-        raise _refuse("dpop_jwk_private")
-    return key
-
-
 def verify_dpop_proof(
     *,
     header_values: list[str],
@@ -254,8 +177,7 @@ def verify_dpop_proof(
     if not isinstance(claims, dict) or not isinstance(header, dict):
         raise _refuse("dpop_malformed")
 
-    typ = header.get("typ")
-    if not isinstance(typ, str) or typ.lower() != DPOP_TYP:
+    if media_type(header.get("typ")) != DPOP_TYP:
         # Stops a client assertion, an access token or a hop assertion being
         # presented as a proof, and the other way round.
         raise _refuse("dpop_typ_unexpected")
@@ -265,7 +187,14 @@ def verify_dpop_proof(
         # Covers `none` and every symmetric algorithm, which s4.2 forbids.
         raise _refuse("dpop_alg_unsupported")
 
-    key = _proof_key(header.get("jwk"), alg)
+    if needs_an_extension(header):
+        raise _refuse("dpop_crit_unsupported")
+
+    # s4.3 check 7 is in here with the rest: no private key in the header.
+    try:
+        key = read_public_key(header.get("jwk"), alg=alg)
+    except UnusableKey as exc:
+        raise _refuse(f"dpop_jwk_{exc.code}", exc) from exc
 
     try:
         verified = jwt.decode(proof, key, algorithms=[alg], registry=_PROOFS).claims

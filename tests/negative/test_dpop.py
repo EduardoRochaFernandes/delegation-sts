@@ -25,13 +25,14 @@ from joserfc import jwt
 from joserfc.jwk import ECKey, OctKey, RSAKey
 
 from sts.config import TOKEN_EXCHANGE_GRANT, Settings
-from sts.dpop import InvalidDPoPProof, _proof_key, consume_dpop_proof, verify_dpop_proof
+from sts.dpop import InvalidDPoPProof, consume_dpop_proof, verify_dpop_proof
 from sts.errors import TemporarilyUnavailable
+from sts.jose import UnusableKey, read_public_key
 from sts.metadata import ACCESS_TOKEN_TYPE
 from sts.replay import JtiCache
 
 from ..chains import claims_of  # noqa: TID252
-from ..conftest import OMIT, RegisteredClient  # noqa: TID252
+from ..conftest import OMIT, RegisteredClient, with_header  # noqa: TID252
 from .test_entitlements import R1, R2, R3, World
 
 pytestmark = pytest.mark.negative
@@ -233,6 +234,20 @@ def test_check_6_the_signature_has_to_be_by_the_key_in_the_header() -> None:
     world = World()
 
     _refused(_request(world, "agent", _proof(world, key=ECKey.generate_key("P-256"))))
+
+
+@pytest.mark.parametrize(
+    "header", [{"crit": ["b64"], "b64": True}, {"crit": []}, {"crit": ["x"], "x": 1}]
+)
+def test_a_proof_that_asks_for_an_extension_is_refused(header, caplog) -> None:
+    """RFC 7515 s4.1.11, for the third kind of JWT this server reads."""
+    world = World()
+    key = world.parties["agent"].dpop_key
+
+    with caplog.at_level(logging.INFO, logger="sts.audit"):
+        _refused(_request(world, "agent", with_header(_proof(world), key, **header)))
+
+    assert _reasons(caplog) == ["dpop_crit_unsupported"]
 
 
 def test_check_6_a_proof_altered_after_signing_is_refused() -> None:
@@ -846,7 +861,6 @@ def _bound_chain(world: World) -> tuple[dict[str, Any], dict[str, Any], tuple[st
     bundle = build_bundle(
         claims_of(t3)["jti"],
         store=world.tokens,
-        assertion_store=world.assertions,
         registry=world.registry,
         settings=world.settings,
     )
@@ -894,7 +908,6 @@ def test_a_chain_of_bearer_tokens_still_verifies_and_says_nothing_of_keys() -> N
     bundle = build_bundle(
         claims_of(t2)["jti"],
         store=world.tokens,
-        assertion_store=world.assertions,
         registry=world.registry,
         settings=world.settings,
     )
@@ -917,7 +930,6 @@ def test_a_bundle_written_before_bindings_were_recorded_still_verifies() -> None
     bundle = build_bundle(
         claims_of(t2)["jti"],
         store=world.tokens,
-        assertion_store=world.assertions,
         registry=world.registry,
         settings=world.settings,
     )
@@ -1010,7 +1022,6 @@ def test_a_token_with_a_binding_the_verifier_cannot_read_matches_no_record(cnf) 
     bundle = build_bundle(
         claims_of(t2)["jti"],
         store=world.tokens,
-        assertion_store=world.assertions,
         registry=world.registry,
         settings=world.settings,
     )
@@ -1119,10 +1130,10 @@ def test_the_size_of_an_rsa_key_is_the_size_of_the_number(modulus, reason) -> No
     def b64(raw: bytes) -> str:
         return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
 
-    with pytest.raises(InvalidDPoPProof) as refused:
-        _proof_key({"kty": "RSA", "n": b64(modulus), "e": "AQAB"}, "RS256")
+    with pytest.raises(UnusableKey) as refused:
+        read_public_key({"kty": "RSA", "n": b64(modulus), "e": "AQAB"}, alg="RS256")
 
-    assert refused.value.reason_code == reason
+    assert f"dpop_jwk_{refused.value.code}" == reason
 
 
 @pytest.mark.parametrize("member", ["x", "y"])

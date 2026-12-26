@@ -48,7 +48,6 @@ from typing import Any
 from .clients import Client, ClientRegistry
 from .config import Settings
 from .delegation import (
-    AssertionStore,
     DelegationAssertion,
     InvalidDelegation,
     consume_delegation_assertion,
@@ -67,7 +66,8 @@ from .errors import (
 from .keystore import KeyStore
 from .metadata import ACCESS_TOKEN_TYPE, JWT_TOKEN_TYPE
 from .replay import JtiCache
-from .tokens import IssuedToken, TokenStore, lookup_token
+from .scopes import split_scope
+from .tokens import IssuedToken, TokenStore, lookup_token, not_before
 
 #: Types this server accepts as a ``subject_token`` or ``actor_token``.
 ACCEPTED_TOKEN_TYPES: frozenset[str] = frozenset({ACCESS_TOKEN_TYPE, JWT_TOKEN_TYPE})
@@ -195,14 +195,24 @@ def _narrow_scope(
     if not requested.strip():
         raise InvalidScope("scope was supplied but empty; omit it to request the default")
 
-    asked = set(requested.split())
+    asked = split_scope(requested)
+    if asked is None:
+        raise InvalidScope("scope contains characters RFC 6749 s3.3 does not allow")
+    if assertion is not None and (undelegated := asked - assertion.scope):
+        # Its own message: the remedy is a different assertion, not a different
+        # registration, and the caller holds the assertion it presented.
+        raise InvalidScope(
+            "requested scope exceeds what the delegation assertion grants: "
+            f"{' '.join(sorted(undelegated))}",
+            reason_code="scope_not_delegated",
+        )
     excess = asked - ceiling
     if excess:
         raise InvalidScope(
             "requested scope exceeds what the subject token carries or what the acting "
             f"client may hold: {' '.join(sorted(excess))}"
         )
-    return frozenset(asked)
+    return asked
 
 
 def validate_exchange(
@@ -223,7 +233,6 @@ def validate_exchange(
     now: datetime,
     delegation_assertion: str | None = None,
     jti_cache: JtiCache | None = None,
-    assertion_store: AssertionStore | None = None,
     dpop_jkt: str | None = None,
 ) -> ExchangeRequest:
     """Validate an RFC 8693 request, or raise an ``OAuthError``."""
@@ -250,6 +259,8 @@ def validate_exchange(
     # or expired one is dead too. Checking only the token's own record here let a
     # child of a revoked root go on minting new tokens, while introspection
     # correctly reported that same child as inactive.
+    if subject is not None:
+        now = not_before(subject, now)
     if subject is None or not store.is_active(subject.jti, now):
         # Indistinguishable from a token that never existed.
         raise InvalidSubjectToken("subject_token is not valid")
@@ -306,7 +317,7 @@ def validate_exchange(
     ceiling = min(actor.max_delegation_depth or 0, MAX_CHAIN_DEPTH)
     if actor.max_delegation_depth <= 0:
         raise TooManyHops(
-            "the acting client is not permitted to delegate (max_delegation_depth is 0)"
+            "the acting client may not receive a delegation (its max_delegation_depth is 0)"
         )
     if depth > ceiling:
         raise TooManyHops(
@@ -375,8 +386,8 @@ def validate_exchange(
     resource_limit: frozenset[str] | None = subject.resource_limit
 
     if settings.require_delegation_assertions:
-        if jti_cache is None or assertion_store is None:
-            raise ServerError("delegation_stores_missing")
+        if jti_cache is None:
+            raise ServerError("replay_cache_missing")
         assertion = verify_delegation_assertion(
             assertion=delegation_assertion,
             expected_delegator=expected_delegator,

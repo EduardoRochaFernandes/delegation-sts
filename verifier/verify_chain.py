@@ -38,8 +38,8 @@ On its own it does not prove that the server issued these tokens. The records
 in a bundle are the server's own account, checked only for consistency, and
 someone who can write a bundle can change them undetected, or type one by hand
 around a single genuine assertion: that any of these tokens existed, and their
-identifiers; each token's audience and its issue and expiry times; whether it
-was revoked; the scope of the first token, which no delegation produced; and
+identifiers; each token's audience and its issue and expiry times; the key it
+is bound to; whether it was revoked; the scope of the first token, which no delegation produced; and
 each later token's exact scope, anywhere inside what was delegated. The output
 says so every time.
 
@@ -83,7 +83,9 @@ with that identifier. ``resource`` names every resource the authority may reach
 from that hop on, and the audience of that record and of every later one must
 be among them; a later delegator may narrow the list. Both compare a
 signed statement with a record, which is the server's word unless that record's
-token is supplied too; then both sides of the comparison are signed.
+token is supplied too; then both sides of the comparison are signed. Both are
+printed with the hop. Any other member is refused: it is something the
+delegator signed and this program could not hold the chain to.
 
 Tokens bound to a key
 ---------------------
@@ -101,8 +103,9 @@ chain can be genuine, so the verifier refuses it by the same rule. With the
 registry as trust anchor it also applies each client's ``max_delegation_depth``.
 
 When the trust anchor is the registry file, four of its other facts are used
-too: a client the registry marks inactive is not trusted as a signer (pass
-``--include-inactive`` to audit a chain from before it was disabled), no record
+too: every client in the chain has to be registered and active, the last one,
+which signs nothing, included (pass ``--include-inactive`` to audit a chain from
+before a client was disabled), no record
 may give a client a scope the registry does not allow it, no client may stand
 deeper in a chain than the registry lets it, and no hop may involve a client
 whose registration (``valid_until``) had ended when the hop's token was issued.
@@ -150,9 +153,10 @@ import sys
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 import jwt as pyjwt
+from cryptography.hazmat.primitives.asymmetric.ec import EllipticCurvePublicKey
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
 from jwt import PyJWK
 
@@ -176,6 +180,13 @@ MAX_TIMESTAMP = 253_402_300_799
 
 #: An RFC 7638 SHA-256 thumbprint: 32 bytes, base64url, no padding.
 _THUMBPRINT = re.compile(r"[A-Za-z0-9_-]{43}")
+
+#: RFC 6749 s3.3: visible ASCII without the double quote and the backslash.
+_SCOPE_TOKEN = re.compile(r"[\x21\x23-\x5B\x5D-\x7E]+")
+
+#: Every member a ``dlg`` grant may have, as for the server. Another one is
+#: something the delegator signed and this program cannot hold the chain to.
+_GRANT_MEMBERS = frozenset({"to", "scope", "max_depth", "parent_hash", "token_jti", "resource"})
 
 #: Prefix of the failure recorded when a check raised instead of deciding.
 INTERNAL_ERROR = "verifier error (treated as a failure)"
@@ -231,6 +242,23 @@ class _HopFail(Exception):
         self.error = error
 
 
+def _media_type(typ: Any) -> str | None:
+    """A ``typ`` header in one spelling (RFC 7515 s4.1.9): no regard to case, and
+    ``application/`` in front of a name with no other slash says nothing."""
+    if not isinstance(typ, str):
+        return None
+    lowered = typ.lower()
+    prefix, _, rest = lowered.partition("/")
+    return rest if prefix == "application" and rest and "/" not in rest else lowered
+
+
+def _needs_an_extension(header: dict[str, Any]) -> bool:
+    """RFC 7515 s4.1.11: ``crit`` lists what a recipient must understand or
+    refuse the JWT. The service this verifier audits understands no extension
+    and refuses the member itself, so nothing it accepted carries one."""
+    return "crit" in header or header.get("b64", True) is not True
+
+
 def _signs(jwk: dict[str, Any]) -> bool:
     """Whether a JWK is offered as a signature key (RFC 7517 s4.2 and s4.3)."""
     if jwk.get("use", "sig") != "sig":
@@ -262,35 +290,96 @@ def _key_in_set(
     if len(matches) != 1:
         return None
     try:
-        return PyJWK.from_dict(matches[0]).key, matches[0]
+        key = PyJWK.from_dict(matches[0]).key
     except Exception:  # noqa: BLE001 - a malformed trusted set is a usage error
         return None
+    # The library also makes a key of a shared secret, and would then read a
+    # public key out of it. Neither party signs with one.
+    if not isinstance(key, (EllipticCurvePublicKey, RSAPublicKey)):
+        return None
+    return key, matches[0]
 
 
 def _trusted_key(
     trusted_keys: dict[str, Any], client_id: Any, kid: Any, *, moment: float, skew: int
-):
+) -> tuple[Any, dict[str, Any]] | None:
     entry = trusted_keys.get(client_id) if isinstance(client_id, str) else None
     return _key_in_set(entry, kid, moment=moment, skew=skew) if entry else None
 
 
-def _public_keys(*sources: Any) -> list[tuple[str, Any]]:
-    """Every readable public key in ``{client_id: {"keys": [...]}}`` documents."""
+def _numbers_of(key: Any) -> tuple[Any, ...]:
+    """The same as ``_key_numbers``, of a key as the library loaded it.
+
+    For the key a signature is about to be checked with. The library is lenient
+    about what it reads, so only the key it arrived at says which key that is.
+    """
+    numbers = key.public_numbers()
+    if isinstance(key, RSAPublicKey):
+        return ("RSA", numbers.n, numbers.e)
+    return ("EC", numbers.x, numbers.y)
+
+
+def _key_numbers(jwk: Any) -> tuple[Any, ...] | None:
+    """What makes a public key the key it is, however it was written down.
+
+    Read here and not by the library, which refuses some spellings of a number.
+    A key it cannot load is still somebody's key: a coordinate with a zero byte
+    in front hid a client's key from the comparison below.
+    """
+    if not isinstance(jwk, dict):
+        return None
+    kty = jwk.get("kty")
+    members = {"EC": ("x", "y"), "RSA": ("n", "e")}.get(kty) if isinstance(kty, str) else None
+    if members is None:
+        return None
+    numbers = []
+    for member in members:
+        value = jwk.get(member)
+        if not isinstance(value, str) or not value:
+            return None
+        try:
+            raw = base64.b64decode(
+                value.rstrip("=") + "=" * (-len(value.rstrip("=")) % 4),
+                altchars=b"-_",
+                validate=True,
+            )
+        except ValueError:
+            return None
+        numbers.append(int.from_bytes(raw, "big"))
+    return (kty, *numbers)
+
+
+def _keys_in(source: Any) -> list[tuple[str, Any]]:
+    """Every key in a ``{client_id: {"keys": [...]}}`` document."""
     found: list[tuple[str, Any]] = []
-    for source in sources:
-        for client_id, entry in (source if isinstance(source, dict) else {}).items():
-            keys = entry.get("keys") if isinstance(entry, dict) else None
-            for jwk in keys if isinstance(keys, list) else []:
-                with contextlib.suppress(Exception):
-                    found.append((str(client_id), PyJWK.from_dict(jwk).key))
+    for client_id, entry in (source if isinstance(source, dict) else {}).items():
+        keys = entry.get("keys") if isinstance(entry, dict) else None
+        found.extend((str(client_id), jwk) for jwk in (keys if isinstance(keys, list) else []))
     return found
 
 
-def _same_public_key(one: Any, other: Any) -> bool:
-    try:
-        return one.public_numbers() == other.public_numbers()
-    except Exception:  # noqa: BLE001 - not two public keys of a kind, so not the same
-        return False
+def _client_key_owners(trusted: Any, bundled: Any, result: Result) -> dict[tuple[Any, ...], str]:
+    """Whose key each key is, for every client key there is any record of.
+
+    One that cannot be read, in a file the *auditor* supplied, is a failure: it
+    could be the key an access token is about to be checked with, and leaving it
+    out of the comparison would be answering "no" without having looked.
+    """
+    owners: dict[tuple[Any, ...], str] = {}
+    for client_id, jwk in _keys_in(trusted):
+        numbers = _key_numbers(jwk)
+        if numbers is None:
+            result.fail(
+                f"a key of client {client_id!r} in the file you supplied cannot be read, so it "
+                "cannot be ruled out that the token service's keys include it"
+            )
+            raise _Stop
+        owners.setdefault(numbers, client_id)
+    for client_id, jwk in _keys_in(bundled):
+        numbers = _key_numbers(jwk)
+        if numbers is not None:
+            owners.setdefault(numbers, client_id)
+    return owners
 
 
 def _outside_key_validity(jwk: dict[str, Any], moment: float, skew: int) -> str | None:
@@ -326,7 +415,7 @@ def _is_identifier(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
-def _is_time(value: Any) -> bool:
+def _is_time(value: Any) -> TypeGuard[float]:
     """A JSON number that is a real instant: not a bool, not NaN, not infinite."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False
@@ -335,6 +424,17 @@ def _is_time(value: Any) -> bool:
     if isinstance(value, float) and not math.isfinite(value):
         return False
     return abs(value) < MAX_TIMESTAMP
+
+
+def _instant(seconds: float) -> datetime:
+    """A time from an assertion, to the microsecond.
+
+    The service keeps times to the microsecond. Compared here with every digit
+    the delegator wrote, an assertion a fraction of one too long would be issued
+    for by the service and refused by this program. (Not ``fromtimestamp``,
+    which on Windows refuses a time before 1970.)
+    """
+    return datetime(1970, 1, 1, tzinfo=UTC) + timedelta(seconds=seconds)
 
 
 def _algorithm_for(key: Any) -> str:
@@ -374,6 +474,8 @@ def verify_bundle(
     require_bound: bool = False,
     depth_limits: dict[str, int] | None = None,
     client_ends: dict[str, datetime] | None = None,
+    registered: set[str] | None = None,
+    all_client_keys: Any = None,
 ) -> Result:
     """Verify every hop in a bundle, oldest first. Always returns a verdict.
 
@@ -399,6 +501,11 @@ def verify_bundle(
         the registry lets that client receive authority.
     :param client_ends: client id -> the moment the registry says that client's
         registration ends. A hop that involves it at or after that moment fails.
+    :param registered: every client the auditor accepts as a party to a chain.
+        A record that names another fails. ``None`` when there is no such list.
+    :param all_client_keys: client id -> JWK Set for every client there is, the
+        ones not trusted included. Used for one thing only: to refuse a service
+        key that is really a client's. Defaults to ``trusted_keys``.
     """
     result = Result()
     try:
@@ -415,6 +522,8 @@ def verify_bundle(
             require_bound=require_bound,
             depth_limits=depth_limits or {},
             client_ends=client_ends or {},
+            registered=registered,
+            all_client_keys=all_client_keys,
         )
     except _Stop:
         pass
@@ -430,7 +539,41 @@ def verify_bundle(
     return result
 
 
-def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
+@dataclass(frozen=True)
+class _Audit:
+    """What the auditor supplied. The same for every hop."""
+
+    trusted_keys: dict[str, Any]
+    issuer: str
+    as_of: datetime | None
+    skew: int
+    scope_limits: dict[str, set[str]]
+    depth_limits: dict[str, int]
+    client_ends: dict[str, datetime]
+    registered: set[str] | None
+
+
+@dataclass
+class _Chain:
+    """What the hops walked so far have established, for the next one to be
+    held to. Everything in it can only narrow."""
+
+    subject: Any
+    #: Who has to have signed the next hop.
+    delegator: Any
+    previous_jti: Any
+    previous_scope: set[str]
+    previous_bound: bool
+    previous_hash: str | None = None
+    depth: int = 0
+    depth_ceiling: int = MAX_CHAIN_DEPTH
+    act: dict[str, Any] | None = None
+    actors: set[Any] = field(default_factory=set)
+    #: Where the authority may go; ``None`` while no delegator has said.
+    resources: set[str] | None = None
+
+
+def _verify(
     bundle: Any,
     trusted_keys: Any,
     expected_issuer: str,
@@ -444,7 +587,62 @@ def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
     require_bound: bool = False,
     depth_limits: dict[str, int],
     client_ends: dict[str, datetime],
+    registered: set[str] | None = None,
+    all_client_keys: Any = None,
 ) -> None:
+    checking_tokens = _check_inputs(
+        bundle, trusted_keys, expected_issuer, tokens, server_keys, require_bound, result
+    )
+    audit = _Audit(
+        trusted_keys=trusted_keys,
+        issuer=expected_issuer,
+        as_of=as_of,
+        skew=skew,
+        scope_limits=scope_limits,
+        depth_limits=depth_limits,
+        client_ends=client_ends,
+        registered=registered,
+    )
+    _check_origin(bundle, audit, result)
+    hops = _records(bundle, audit, result)
+    _check_root(bundle, hops, result)
+    _check_record_times(hops, result)
+    _walk(hops, audit, result)
+    if checking_tokens:
+        _check_tokens(
+            tokens,
+            server_keys,
+            hops,
+            expected_issuer,
+            result,
+            skew=skew,
+            owners=_client_key_owners(
+                trusted_keys if all_client_keys is None else all_client_keys,
+                bundle.get("client_keys"),
+                result,
+            ),
+        )
+        if require_bound and not result.bound:
+            result.fail(
+                "no token the service signed was supplied for the newest record, "
+                f"{hops[-1]['jti']}, and one was required"
+            )
+            raise _Stop
+    if as_of is not None:
+        _check_as_of(hops[-1], as_of, skew, result)
+
+
+def _check_inputs(
+    bundle: Any,
+    trusted_keys: Any,
+    expected_issuer: Any,
+    tokens: Any,
+    server_keys: Any,
+    require_bound: bool,
+    result: Result,
+) -> bool:
+    """Refuse to start without a trust anchor. Returns whether tokens are to be
+    checked as well."""
     version = bundle.get("version") if isinstance(bundle, dict) else None
     # `True == 1` and `1.0 == 1` in Python; a version is the integer 1.
     if type(version) is not int or version != 1:
@@ -477,16 +675,20 @@ def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
                 "them its signature cannot be checked"
             )
             raise _Stop
+    return checking_tokens
 
+
+def _check_origin(bundle: dict[str, Any], audit: _Audit, result: Result) -> None:
+    """The bundle is about the deployment being audited."""
     issuer = bundle.get("issuer")
-    if issuer != expected_issuer:
-        result.fail(f"bundle issuer {issuer!r} is not the expected {expected_issuer!r}")
+    if issuer != audit.issuer:
+        result.fail(f"bundle issuer {issuer!r} is not the expected {audit.issuer!r}")
         raise _Stop
 
     # The bundle's own keys are never trusted, but a mismatch is worth saying.
     bundle_keys = bundle.get("client_keys")
     for client_id, entry in (bundle_keys if isinstance(bundle_keys, dict) else {}).items():
-        trusted = trusted_keys.get(client_id)
+        trusted = audit.trusted_keys.get(client_id)
         if trusted is None:
             result.warnings.append(
                 f"bundle carries keys for {client_id!r} that the trusted set does not"
@@ -496,6 +698,9 @@ def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
                 f"bundle's keys for {client_id!r} differ from the trusted set (ignored)"
             )
 
+
+def _records(bundle: dict[str, Any], audit: _Audit, result: Result) -> list[dict[str, Any]]:
+    """The token records, oldest first, each of them usable and permitted."""
     recorded = bundle.get("hops")
     if not isinstance(recorded, list) or not recorded:
         result.fail("bundle contains no hops")
@@ -519,7 +724,7 @@ def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
         result.fail("two records in the bundle share a token identifier")
         raise _Stop
     for hop in hops:
-        beyond = _scope_of(hop) - scope_limits.get(hop["client_id"], _scope_of(hop))  # type: ignore[operator]
+        beyond = _scope_of(hop) - audit.scope_limits.get(hop["client_id"], _scope_of(hop))  # type: ignore[operator]
         if beyond:
             result.fail(
                 f"record {hop['jti']} gives {hop['client_id']!r} scope {sorted(beyond)}, which "
@@ -531,7 +736,12 @@ def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
                 f"record {hop['jti']} is marked revoked at {hop.get('revoked_at')} (the "
                 "server's word; a PASS says nothing about whether a token was usable)"
             )
+    return hops
 
+
+def _check_root(bundle: dict[str, Any], hops: list[dict[str, Any]], result: Result) -> None:
+    """The chain begins with a token a client obtained for itself, and ends with
+    the one the bundle says it is about."""
     # The bundle says which token it is about; that must be its newest record,
     # or a bundle for one chain could be passed off as evidence for another.
     if bundle.get("subject_jti") != hops[-1].get("jti"):
@@ -571,34 +781,26 @@ def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
         )
         raise _Stop
 
+
+def _check_record_times(hops: list[dict[str, Any]], result: Result) -> None:
+    """Every record has a usable life, inside its parent's, and a usable binding."""
     # The times on the records are the server's word; no delegator signed them.
     # They are still checked for consistency, so that a record cannot be left
     # without a usable time (which would switch a later check off) or claim to
     # outlive the token it was derived from.
-    previous_issued = previous_expires = None
+    previous: tuple[datetime, datetime] | None = None
     for hop in hops:
         issued, expires = _parse_time(hop.get("issued_at")), _parse_time(hop.get("expires_at"))
         if issued is None or expires is None or expires <= issued:
             result.fail(f"record {hop.get('jti')} has no usable issued_at/expires_at")
             raise _Stop
-        if previous_issued is not None and (issued < previous_issued or expires > previous_expires):
+        if previous is not None and (issued < previous[0] or expires > previous[1]):
             result.fail(
                 f"record {hop.get('jti')} claims to precede, or to outlive, the token it was "
                 "derived from"
             )
             raise _Stop
-        previous_issued, previous_expires = issued, expires
-
-    previous_hash: str | None = None
-    previous_scope: set[str] = _scope_of(root) or set()
-    subject = root.get("subject")
-    expected_delegator = root.get("client_id")
-    previous_jti = root.get("jti")
-    depth_ceiling = MAX_CHAIN_DEPTH
-    expected_act: dict[str, Any] | None = None
-    actors: set[Any] = set()
-    allowed_resources: set[str] | None = None
-    previous_bound = bool(root.get("cnf_jkt"))
+        previous = (issued, expires)
     for hop in hops:
         bound_to = hop.get("cnf_jkt")
         if bound_to is not None and not (
@@ -607,378 +809,443 @@ def _verify(  # noqa: C901, PLR0912, PLR0915 - a verifier is a list of checks
             result.fail(f"record {hop.get('jti')!r} has a key binding that is not a thumbprint")
             raise _Stop
 
+
+def _walk(hops: list[dict[str, Any]], audit: _Audit, result: Result) -> None:
+    """Every hop, oldest first, each held to what the ones before established."""
+    root = hops[0]
+    chain = _Chain(
+        subject=root.get("subject"),
+        delegator=root.get("client_id"),
+        previous_jti=root.get("jti"),
+        previous_scope=_scope_of(root) or set(),
+        previous_bound=bool(root.get("cnf_jkt")),
+    )
     result.hops.append(
         {
-            "jti": previous_jti,
+            "jti": chain.previous_jti,
             "role": "root",
-            "client_id": expected_delegator,
-            "subject": subject,
-            "scope": sorted(previous_scope),
+            "client_id": chain.delegator,
+            "subject": chain.subject,
+            "scope": sorted(chain.previous_scope),
             "verified": True,
             "revoked_at": root.get("revoked_at"),
             "cnf_jkt": root.get("cnf_jkt") or None,
         }
     )
-
-    for depth, hop in enumerate(hops[1:], start=1):
-        jti = hop.get("jti")
-        record: dict[str, Any] = {
-            "jti": jti,
+    for hop in hops[1:]:
+        shown: dict[str, Any] = {
+            "jti": hop.get("jti"),
             "role": "delegated",
             "verified": False,
             "revoked_at": hop.get("revoked_at"),
             "cnf_jkt": hop.get("cnf_jkt") or None,
         }
-
+        result.hops.append(shown)
         try:
-            if hop.get("parent_jti") != previous_jti:
-                raise _HopFail(
-                    f"claims parent {hop.get('parent_jti')!r} but follows {previous_jti!r}",
-                    "parent link broken",
-                )
-
-            raw = hop.get("assertion")
-            if not isinstance(raw, str) or not raw:
-                raise _HopFail(
-                    "no delegation assertion — this hop is unproven", "missing assertion"
-                )
-
-            try:
-                header = pyjwt.get_unverified_header(raw)
-                claims_unverified = pyjwt.decode(raw, options={"verify_signature": False})
-            except Exception as exc:  # noqa: BLE001
-                raise _HopFail("assertion is not a well-formed JWT", "malformed assertion") from exc
-
-            typ = header.get("typ")
-            if not isinstance(typ, str) or typ.lower() != DELEGATION_TYP:
-                raise _HopFail(f"assertion typ is {typ!r}", "wrong typ")
-
-            delegator = claims_unverified.get("iss")
-            if delegator != expected_delegator:
-                raise _HopFail(
-                    f"assertion is signed by {delegator!r}, but this hop had to be authorised "
-                    f"by {expected_delegator!r}",
-                    "wrong delegator",
-                )
-
-            # The moment the server says it accepted this assertion. Every record
-            # was required to carry a usable time before the hops were walked.
-            issued = _parse_time(hop.get("issued_at"))
-            if issued is None:  # unreachable, as said
-                raise _HopFail("no time to check the assertion against", "bad times")
-
-            kid = header.get("kid")
-            found = _trusted_key(trusted_keys, delegator, kid, moment=issued.timestamp(), skew=skew)
-            if found is None:
-                raise _HopFail(
-                    f"no TRUSTED key for {delegator!r} kid {kid!r} — the bundle's own keys are "
-                    "not used",
-                    "no trusted key",
-                )
-            key, key_jwk = found
-
-            try:
-                claims = pyjwt.decode(
-                    raw,
-                    key=key,
-                    # Decided by the trusted key, not by the assertion's header:
-                    # an RSA `alg` over an EC key used to raise inside the
-                    # library instead of failing the hop.
-                    algorithms=[_algorithm_for(key)],
-                    # Expiry is checked against the issuance time below, not the wall
-                    # clock: an audit happens long after a 300-second assertion dies.
-                    options={
-                        "verify_aud": False,
-                        "verify_exp": False,
-                        "verify_nbf": False,
-                        "verify_iat": False,
-                        "require": ["iss", "sub", "exp", "iat", "jti"],
-                    },
-                )
-            except Exception as exc:  # noqa: BLE001 - whatever went wrong, it did not verify
-                raise _HopFail(
-                    f"assertion signature does not verify ({exc})", "bad signature"
-                ) from exc
-
-            # Audience: the assertion must have been minted for *this* deployment.
-            # The issuer identifier and nothing else, as the server requires
-            # (RFC 10070 s4): an assertion that also names another deployment
-            # could have been collected there.
-            audience = claims.get("aud")
-            if audience != issuer and audience != [issuer]:
-                raise _HopFail(
-                    f"assertion audience {audience!r} is not exactly this issuer",
-                    "wrong audience",
-                )
-
-            if claims.get("sub") != subject:
-                raise _HopFail(
-                    f"assertion concerns {claims.get('sub')!r}, not the chain's subject",
-                    "subject mismatch",
-                )
-            if hop.get("subject") != subject:
-                raise _HopFail(
-                    f"token record's subject is {hop.get('subject')!r}", "record subject mismatch"
-                )
-
-            grant = claims.get("dlg")
-            if not isinstance(grant, dict):
-                raise _HopFail("assertion carries no dlg grant", "no grant")
-            if not _is_identifier(grant.get("to")):
-                raise _HopFail("assertion does not name who it delegates to", "no delegatee")
-            if grant.get("to") != hop.get("client_id"):
-                raise _HopFail(
-                    f"assertion delegates to {grant.get('to')!r}, but the token was issued to "
-                    f"{hop.get('client_id')!r}",
-                    "delegatee mismatch",
-                )
-
-            # When the delegator named the token it was delegating, this hop has
-            # to have been made from that token and no other.
-            named_token = grant.get("token_jti")
-            if named_token is not None and named_token != previous_jti:
-                raise _HopFail(
-                    f"assertion is for token {named_token!r}, but this hop was made from "
-                    f"{previous_jti!r}",
-                    "token mismatch",
-                )
-            # And when it said where the authority may go, that holds from this
-            # hop to the end of the chain: a later delegator can narrow the list
-            # and cannot widen it by leaving it out, as with scope and depth.
-            named_resource = grant.get("resource")
-            if named_resource is not None:
-                named = [named_resource] if isinstance(named_resource, str) else named_resource
-                if (
-                    not isinstance(named, list)
-                    or not named
-                    or not all(isinstance(item, str) and item for item in named)
-                ):
-                    raise _HopFail("assertion's resource is not a list of strings", "bad grant")
-                allowed_resources = (
-                    set(named) if allowed_resources is None else allowed_resources & set(named)
-                )
-            if allowed_resources is not None and hop.get("audience") not in allowed_resources:
-                raise _HopFail(
-                    f"token is addressed to {hop.get('audience')!r}, outside the "
-                    f"{sorted(allowed_resources)} the delegators in this chain allowed",
-                    "audience outside delegation",
-                )
-
-            # A registration that had ended when this token was issued. The
-            # server refuses the delegator, the delegatee and the chain's subject
-            # alike, so a hop that names any of them after its end date is not
-            # one the server made.
-            for role, party in (
-                ("the delegator", delegator),
-                ("the delegatee", hop.get("client_id")),
-                ("the chain's subject", subject),
-            ):
-                ended = client_ends.get(party) if isinstance(party, str) else None
-                if ended is not None and issued >= ended:
-                    raise _HopFail(
-                        f"{role}, {party!r}, had a registration that ended at "
-                        f"{ended.isoformat()}; this token is recorded as issued at "
-                        f"{issued.isoformat()}",
-                        "registration had ended",
-                    )
-
-            # Sender constraint does not weaken down a chain: the server refuses to
-            # exchange a token bound to a key for one bound to nothing.
-            if previous_bound and not hop.get("cnf_jkt"):
-                raise _HopFail(
-                    "the token this hop was made from is bound to a key, and this one is "
-                    "bound to none; the server does not issue a bearer token from a bound one",
-                    "binding dropped",
-                )
-
-            # The server refuses a chain in which a client acts twice, and one in
-            # which the subject of an already delegated token acts on it. Every
-            # signature in such a chain can be genuine, so nothing above notices;
-            # but the server never issued it, and a bundle that says it did is
-            # not evidence of anything the server would have allowed.
-            if hop.get("client_id") in actors:
-                raise _HopFail(
-                    f"{hop.get('client_id')!r} already acts earlier in this chain; the server "
-                    "refuses a chain in which a client appears twice",
-                    "cycle",
-                )
-            if depth > 1 and hop.get("client_id") == subject:
-                raise _HopFail(
-                    f"{hop.get('client_id')!r} is the subject of this delegated token and "
-                    "cannot also act on it",
-                    "cycle",
-                )
-
-            if (grant.get("parent_hash") or None) != (previous_hash or None):
-                raise _HopFail(
-                    f"assertion is bound to parent hash {grant.get('parent_hash')!r}, but this "
-                    f"chain's previous hash is {previous_hash!r}",
-                    "parent hash mismatch",
-                )
-
-            # Lifetime sanity, which does not decay with time.
-            iat, exp = claims.get("iat"), claims.get("exp")
-            if not _is_time(iat) or not _is_time(exp):
-                raise _HopFail("assertion iat/exp are not finite numbers", "bad times")
-            if exp <= iat:
-                raise _HopFail("assertion expires before it was issued", "bad times")
-            if exp - iat > MAX_ASSERTION_LIFETIME_SECONDS:
-                raise _HopFail(
-                    f"assertion lifetime {int(exp - iat)}s exceeds the permitted "
-                    f"{MAX_ASSERTION_LIFETIME_SECONDS}s",
-                    "lifetime too long",
-                )
-
-            # Was the assertion valid when the server says it issued the token?
-            # With the same tolerance the server allowed itself: it accepts an
-            # assertion dated slightly ahead of its own clock, or just expired,
-            # and evidence it accepted must not fail here for that alone.
-            if not (iat - skew <= issued.timestamp() <= exp + skew):
-                raise _HopFail(
-                    f"assertion was not valid when its token was issued, at "
-                    f"{issued.isoformat()} (valid {int(iat)}..{int(exp)}, tolerance {skew}s)",
-                    "not valid at that time",
-                )
-            # A key the auditor's file limits in time signs only inside that time.
-            expired = _outside_key_validity(key_jwk, issued.timestamp(), skew)
-            if expired:
-                raise _HopFail(
-                    f"signed by {delegator!r} with key {kid!r}, but {expired}; this token is "
-                    f"recorded as issued at {issued.isoformat()}",
-                    "key not valid at that time",
-                )
-            # `nbf`, when the delegator set one, is part of what they signed.
-            nbf = claims.get("nbf")
-            if nbf is not None:
-                if not _is_time(nbf):
-                    raise _HopFail("assertion nbf is not a finite number", "bad times")
-                if issued.timestamp() < nbf - skew:
-                    raise _HopFail(
-                        f"assertion was used at {issued.isoformat()}, before its nbf",
-                        "not valid at that time",
-                    )
-            # Nothing in the chain can be dated after the moment the auditor
-            # knows the newest token was in use.
-            if as_of is not None and iat - skew > as_of.timestamp():
-                raise _HopFail(
-                    f"assertion is dated after {as_of.isoformat()}, when the chain was "
-                    "already in use",
-                    "not valid at that time",
-                )
-
-            # `or` would be wrong here: max_depth=0 is falsy, so `x or DEFAULT`
-            # silently turned "no further hops" into the maximum. Same trap as
-            # `store or TokenStore()` in the app factory.
-            raw_depth = grant.get("max_depth")
-            if isinstance(raw_depth, bool) or not isinstance(raw_depth, int):
-                raise _HopFail("assertion max_depth is not an integer", "bad max_depth")
-            if raw_depth < 1:
-                raise _HopFail(
-                    f"assertion permits {raw_depth} hops, so it authorises nothing",
-                    "max_depth too low",
-                )
-            depth_ceiling = min(depth_ceiling, raw_depth)
-            if depth > depth_ceiling:
-                raise _HopFail(
-                    f"chain is {depth} hops deep, above the {depth_ceiling} permitted by the "
-                    "assertions in it",
-                    "too deep",
-                )
-
-            # The registry's own limit on where in a chain this client may stand,
-            # which the server applies before it looks at the assertion.
-            allowed_depth = depth_limits.get(hop["client_id"])
-            if allowed_depth is not None and depth > min(allowed_depth, MAX_CHAIN_DEPTH):
-                raise _HopFail(
-                    f"{hop['client_id']!r} receives authority {depth} hops deep, and the "
-                    f"registry allows it at most {allowed_depth}",
-                    "too deep for this client",
-                )
-
-            recomputed = _link_hash(previous_hash, raw)
-            if recomputed != hop.get("chain_hash"):
-                raise _HopFail(
-                    f"recorded chain hash {hop.get('chain_hash')!r} does not match the recomputed "
-                    f"{recomputed!r} — this link has been altered",
-                    "chain hash mismatch",
-                )
-
-            granted_raw = grant.get("scope")
-            if not isinstance(granted_raw, str):
-                raise _HopFail("assertion's granted scope is not a string", "bad grant")
-            granted = set(granted_raw.split())
-            token_scope = _scope_of(hop) or set()
-            if not token_scope <= granted:
-                raise _HopFail(
-                    f"token carries scope {sorted(token_scope)} beyond the {sorted(granted)} "
-                    "that was delegated",
-                    "scope exceeds delegation",
-                )
-            if not token_scope <= previous_scope:
-                raise _HopFail(
-                    f"scope {sorted(token_scope)} is wider than the previous hop's "
-                    f"{sorted(previous_scope)} — scope may only narrow",
-                    "scope widened",
-                )
-
-            # The act chain must agree with the hops we walked.
-            expected_act = {"sub": hop.get("client_id")} | (
-                {"act": expected_act} if expected_act else {}
-            )
-            if hop.get("act") != expected_act:
-                raise _HopFail(
-                    f"act claim {json.dumps(hop.get('act'))} does not match the walked chain "
-                    f"{json.dumps(expected_act)}",
-                    "act mismatch",
-                )
+            shown.update(_check_hop(hop, chain, audit))
         except _HopFail as failure:
-            result.fail(f"hop {jti}: {failure.message}")
-            record["error"] = failure.error
-            result.hops.append(record)
+            result.fail(f"hop {hop.get('jti')}: {failure.message}")
+            shown["error"] = failure.error
             raise _Stop from failure
 
-        record.update(
-            {
-                "verified": True,
-                "delegator": delegator,
-                "delegatee": grant.get("to"),
-                "scope": sorted(token_scope),
-                "chain_hash": recomputed,
-            }
+
+def _check_hop(hop: dict[str, Any], chain: _Chain, audit: _Audit) -> dict[str, Any]:
+    """Verify one hop and move ``chain`` on past it, or raise ``_HopFail``."""
+    chain.depth += 1
+    # The moment the server says it accepted this assertion. Every record was
+    # required to carry a usable time before the hops were walked.
+    issued = _parse_time(hop.get("issued_at"))
+    if issued is None:  # unreachable, as said
+        raise _HopFail("no time to check the assertion against", "bad times")
+    if hop.get("parent_jti") != chain.previous_jti:
+        raise _HopFail(
+            f"claims parent {hop.get('parent_jti')!r} but follows {chain.previous_jti!r}",
+            "parent link broken",
         )
-        result.hops.append(record)
+    raw = hop.get("assertion")
+    if not isinstance(raw, str) or not raw:
+        raise _HopFail("no delegation assertion — this hop is unproven", "missing assertion")
 
-        previous_hash = recomputed
-        previous_scope = token_scope
-        expected_delegator = hop.get("client_id")
-        previous_jti = jti
-        actors.add(hop.get("client_id"))
-        previous_bound = bool(hop.get("cnf_jkt"))
+    claims, key_jwk = _signed_claims(raw, issued, chain, audit)
+    grant = _grant_of(claims, hop, chain, audit)
+    _check_destination(grant, hop, chain)
+    _check_parties(hop, issued, chain, audit)
+    if (grant.get("parent_hash") or None) != (chain.previous_hash or None):
+        raise _HopFail(
+            f"assertion is bound to parent hash {grant.get('parent_hash')!r}, but this "
+            f"chain's previous hash is {chain.previous_hash!r}",
+            "parent hash mismatch",
+        )
+    _check_hop_times(claims, key_jwk, issued, chain, audit)
+    _check_depth(grant, hop, chain, audit)
+    recomputed = _link_hash(chain.previous_hash, raw)
+    if recomputed != hop.get("chain_hash"):
+        raise _HopFail(
+            f"recorded chain hash {hop.get('chain_hash')!r} does not match the recomputed "
+            f"{recomputed!r} — this link has been altered",
+            "chain hash mismatch",
+        )
+    token_scope = _check_scope(grant, hop, chain)
+    # The act chain must agree with the hops we walked.
+    act = {"sub": hop.get("client_id")} | ({"act": chain.act} if chain.act else {})
+    if hop.get("act") != act:
+        raise _HopFail(
+            f"act claim {json.dumps(hop.get('act'))} does not match the walked chain "
+            f"{json.dumps(act)}",
+            "act mismatch",
+        )
 
-    if checking_tokens:
-        client_keys = _public_keys(trusted_keys, bundle.get("client_keys"))
-        _check_tokens(tokens, server_keys, hops, issuer, result, skew=skew, clients=client_keys)
-        if require_bound and not result.bound:
-            result.fail(
-                "no token the service signed was supplied for the newest record, "
-                f"{hops[-1]['jti']}, and one was required"
+    established = {
+        "verified": True,
+        "delegator": chain.delegator,
+        "delegatee": grant.get("to"),
+        "scope": sorted(token_scope),
+        "chain_hash": recomputed,
+        # What this delegator added to who and how much, or null for nothing.
+        "limited_to_token": grant.get("token_jti"),
+        "limited_to_resources": _resources_in(grant),
+    }
+    chain.previous_hash = recomputed
+    chain.previous_scope = token_scope
+    chain.delegator = hop.get("client_id")
+    chain.previous_jti = hop.get("jti")
+    chain.previous_bound = bool(hop.get("cnf_jkt"))
+    chain.actors.add(hop.get("client_id"))
+    chain.act = act
+    return established
+
+
+def _signed_claims(
+    raw: str, issued: datetime, chain: _Chain, audit: _Audit
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The claims of a hop assertion, once it verifies with a trusted key of the
+    party that had to sign it, and that key's JWK."""
+    try:
+        header = pyjwt.get_unverified_header(raw)
+        claims_unverified = pyjwt.decode(raw, options={"verify_signature": False})
+    except Exception as exc:  # noqa: BLE001
+        raise _HopFail("assertion is not a well-formed JWT", "malformed assertion") from exc
+
+    typ = header.get("typ")
+    if _media_type(typ) != DELEGATION_TYP:
+        raise _HopFail(f"assertion typ is {typ!r}", "wrong typ")
+    if _needs_an_extension(header):
+        raise _HopFail(
+            "assertion asks for a JOSE extension (crit or b64), and the server accepts none",
+            "unsupported extension",
+        )
+
+    delegator = claims_unverified.get("iss")
+    if delegator != chain.delegator:
+        raise _HopFail(
+            f"assertion is signed by {delegator!r}, but this hop had to be authorised "
+            f"by {chain.delegator!r}",
+            "wrong delegator",
+        )
+
+    kid = header.get("kid")
+    found = _trusted_key(
+        audit.trusted_keys, delegator, kid, moment=issued.timestamp(), skew=audit.skew
+    )
+    if found is None:
+        raise _HopFail(
+            f"no TRUSTED key for {delegator!r} kid {kid!r} — the bundle's own keys are not used",
+            "no trusted key",
+        )
+    key, key_jwk = found
+    try:
+        claims = pyjwt.decode(
+            raw,
+            key=key,
+            # Decided by the trusted key, not by the assertion's header: an RSA
+            # `alg` over an EC key used to raise inside the library instead of
+            # failing the hop.
+            algorithms=[_algorithm_for(key)],
+            # Expiry is checked against the issuance time below, not the wall
+            # clock: an audit happens long after a 300-second assertion dies.
+            options={
+                "verify_aud": False,
+                "verify_exp": False,
+                "verify_nbf": False,
+                "verify_iat": False,
+                "require": ["iss", "sub", "exp", "iat", "jti"],
+            },
+        )
+    except Exception as exc:  # noqa: BLE001 - whatever went wrong, it did not verify
+        raise _HopFail(f"assertion signature does not verify ({exc})", "bad signature") from exc
+    return claims, key_jwk
+
+
+def _grant_of(
+    claims: dict[str, Any], hop: dict[str, Any], chain: _Chain, audit: _Audit
+) -> dict[str, Any]:
+    """The ``dlg`` grant, once it is for this deployment, subject and delegatee."""
+    # The issuer identifier and nothing else, as the server requires (RFC 10070
+    # s4): an assertion that also names another deployment could have been
+    # collected there.
+    audience = claims.get("aud")
+    if audience != audit.issuer and audience != [audit.issuer]:
+        raise _HopFail(
+            f"assertion audience {audience!r} is not exactly this issuer", "wrong audience"
+        )
+    if claims.get("sub") != chain.subject:
+        raise _HopFail(
+            f"assertion concerns {claims.get('sub')!r}, not the chain's subject",
+            "subject mismatch",
+        )
+    if hop.get("subject") != chain.subject:
+        raise _HopFail(
+            f"token record's subject is {hop.get('subject')!r}", "record subject mismatch"
+        )
+    grant = claims.get("dlg")
+    if not isinstance(grant, dict):
+        raise _HopFail("assertion carries no dlg grant", "no grant")
+    unknown = sorted(set(grant) - _GRANT_MEMBERS)
+    if unknown:
+        raise _HopFail(
+            f"the delegator signed {unknown} into the grant, which this verifier does not "
+            "know and so cannot say was respected",
+            "unknown grant member",
+        )
+    if not _is_identifier(grant.get("to")):
+        raise _HopFail("assertion does not name who it delegates to", "no delegatee")
+    if grant.get("to") != hop.get("client_id"):
+        raise _HopFail(
+            f"assertion delegates to {grant.get('to')!r}, but the token was issued to "
+            f"{hop.get('client_id')!r}",
+            "delegatee mismatch",
+        )
+    return grant
+
+
+def _resources_in(grant: dict[str, Any]) -> list[str] | None:
+    """The resources a grant names, or ``None`` when it does not limit them."""
+    if "resource" not in grant:
+        return None
+    named = grant["resource"]
+    named = [named] if isinstance(named, str) else named
+    if (
+        not isinstance(named, list)
+        or not named
+        or not all(isinstance(item, str) and item for item in named)
+    ):
+        raise _HopFail("assertion's resource is not a list of strings", "bad grant")
+    return sorted(set(named))
+
+
+def _check_destination(grant: dict[str, Any], hop: dict[str, Any], chain: _Chain) -> None:
+    """Which token the authority came from, and where it may be taken."""
+    # When the delegator named the token it was delegating, this hop has to have
+    # been made from that token and no other. `null` names none, and is not the
+    # same as leaving it out.
+    if "token_jti" in grant and grant["token_jti"] != chain.previous_jti:
+        raise _HopFail(
+            f"assertion is for token {grant['token_jti']!r}, but this hop was made from "
+            f"{chain.previous_jti!r}",
+            "token mismatch",
+        )
+    # And when it said where the authority may go, that holds from this hop to
+    # the end of the chain: a later delegator can narrow the list and cannot
+    # widen it by leaving it out, as with scope and depth.
+    named = _resources_in(grant)
+    if named is not None:
+        chain.resources = set(named) if chain.resources is None else chain.resources & set(named)
+    # (A list, because a record may hold anything at all where the audience
+    # belongs, and a set can only be asked about some of it.)
+    if chain.resources is not None and hop.get("audience") not in list(chain.resources):
+        raise _HopFail(
+            f"token is addressed to {hop.get('audience')!r}, outside the "
+            f"{sorted(chain.resources)} the delegators in this chain allowed",
+            "audience outside delegation",
+        )
+
+
+def _check_parties(hop: dict[str, Any], issued: datetime, chain: _Chain, audit: _Audit) -> None:
+    """Who takes part: registered, still so at the time, and each only once."""
+    delegatee = hop.get("client_id")
+    # A delegator that is not registered has no trusted key and has already
+    # failed. The last delegatee signs nothing, so nothing else asks about it.
+    if audit.registered is not None and delegatee not in audit.registered:
+        raise _HopFail(
+            f"the delegatee, {delegatee!r}, is not an active client in the registry",
+            "delegatee not registered",
+        )
+    # A registration that had ended when this token was issued. The server
+    # refuses the delegator, the delegatee and the chain's subject alike, so a
+    # hop that names any of them after its end date is not one the server made.
+    for role, party in (
+        ("the delegator", chain.delegator),
+        ("the delegatee", delegatee),
+        ("the chain's subject", chain.subject),
+    ):
+        ended = audit.client_ends.get(party) if isinstance(party, str) else None
+        if ended is not None and issued >= ended:
+            raise _HopFail(
+                f"{role}, {party!r}, had a registration that ended at "
+                f"{ended.isoformat()}; this token is recorded as issued at "
+                f"{issued.isoformat()}",
+                "registration had ended",
             )
-            raise _Stop
 
-    if as_of is not None:
-        newest = hops[-1]
-        begins = _parse_time(newest.get("issued_at"))
-        ends = _parse_time(newest.get("expires_at"))
-        if begins is None or ends is None:  # unreachable, as above
-            result.fail("newest record has no usable times")
-            raise _Stop
-        moment = as_of.timestamp()
-        if not (begins.timestamp() - skew <= moment <= ends.timestamp() + skew):
-            result.fail(
-                f"the newest token was not live at {as_of.isoformat()}: its record runs "
-                f"{begins.isoformat()} to {ends.isoformat()}"
+    # Sender constraint does not weaken down a chain: the server refuses to
+    # exchange a token bound to a key for one bound to nothing.
+    if chain.previous_bound and not hop.get("cnf_jkt"):
+        raise _HopFail(
+            "the token this hop was made from is bound to a key, and this one is "
+            "bound to none; the server does not issue a bearer token from a bound one",
+            "binding dropped",
+        )
+
+    # The server refuses a chain in which a client acts twice, and one in which
+    # the subject of an already delegated token acts on it. Every signature in
+    # such a chain can be genuine, so nothing above notices; but the server never
+    # issued it, and a bundle that says it did is not evidence of anything the
+    # server would have allowed.
+    if delegatee in chain.actors:
+        raise _HopFail(
+            f"{delegatee!r} already acts earlier in this chain; the server "
+            "refuses a chain in which a client appears twice",
+            "cycle",
+        )
+    if chain.depth > 1 and delegatee == chain.subject:
+        raise _HopFail(
+            f"{delegatee!r} is the subject of this delegated token and cannot also act on it",
+            "cycle",
+        )
+
+
+def _check_hop_times(
+    claims: dict[str, Any],
+    key_jwk: dict[str, Any],
+    issued: datetime,
+    chain: _Chain,
+    audit: _Audit,
+) -> None:
+    """The assertion, and the key that signed it, were good when it was used."""
+    skew = timedelta(seconds=audit.skew)
+    # Lifetime sanity, which does not decay with time.
+    raw_iat, raw_exp = claims.get("iat"), claims.get("exp")
+    if not _is_time(raw_iat) or not _is_time(raw_exp):
+        raise _HopFail("assertion iat/exp are not finite numbers", "bad times")
+    iat, exp = _instant(raw_iat), _instant(raw_exp)
+    if exp <= iat:
+        raise _HopFail("assertion expires before it was issued", "bad times")
+    if exp - iat > timedelta(seconds=MAX_ASSERTION_LIFETIME_SECONDS):
+        raise _HopFail(
+            f"assertion lifetime {(exp - iat).total_seconds():g}s exceeds the permitted "
+            f"{MAX_ASSERTION_LIFETIME_SECONDS}s",
+            "lifetime too long",
+        )
+
+    # Was the assertion valid when the server says it issued the token? With the
+    # same tolerance the server allowed itself: it accepts an assertion dated
+    # slightly ahead of its own clock, or just expired, and evidence it accepted
+    # must not fail here for that alone.
+    if not (iat - skew <= issued <= exp + skew):
+        raise _HopFail(
+            f"assertion was not valid when its token was issued, at "
+            f"{issued.isoformat()} (valid {int(raw_iat)}..{int(raw_exp)}, "
+            f"tolerance {audit.skew}s)",
+            "not valid at that time",
+        )
+    # A key the auditor's file limits in time signs only inside that time.
+    expired = _outside_key_validity(key_jwk, issued.timestamp(), audit.skew)
+    if expired:
+        raise _HopFail(
+            f"signed by {chain.delegator!r} with key {key_jwk.get('kid')!r}, but {expired}; "
+            f"this token is recorded as issued at {issued.isoformat()}",
+            "key not valid at that time",
+        )
+    # `nbf`, when the delegator set one, is part of what they signed.
+    if "nbf" in claims:
+        nbf = claims["nbf"]
+        if not _is_time(nbf):
+            raise _HopFail("assertion nbf is not a finite number", "bad times")
+        if issued < _instant(nbf) - skew:
+            raise _HopFail(
+                f"assertion was used at {issued.isoformat()}, before its nbf",
+                "not valid at that time",
             )
-            raise _Stop
+    # Nothing in the chain can be dated after the moment the auditor knows the
+    # newest token was in use.
+    if audit.as_of is not None and iat - skew > audit.as_of:
+        raise _HopFail(
+            f"assertion is dated after {audit.as_of.isoformat()}, when the chain was "
+            "already in use",
+            "not valid at that time",
+        )
+
+
+def _check_depth(grant: dict[str, Any], hop: dict[str, Any], chain: _Chain, audit: _Audit) -> None:
+    """How long the chain may be: the smallest limit any delegator signed."""
+    # `or` would be wrong here: max_depth=0 is falsy, so `x or DEFAULT` silently
+    # turned "no further hops" into the maximum.
+    raw_depth = grant.get("max_depth")
+    if isinstance(raw_depth, bool) or not isinstance(raw_depth, int):
+        raise _HopFail("assertion max_depth is not an integer", "bad max_depth")
+    if raw_depth < 1:
+        raise _HopFail(
+            f"assertion permits {raw_depth} hops, so it authorises nothing",
+            "max_depth too low",
+        )
+    chain.depth_ceiling = min(chain.depth_ceiling, raw_depth)
+    if chain.depth > chain.depth_ceiling:
+        raise _HopFail(
+            f"chain is {chain.depth} hops deep, above the {chain.depth_ceiling} permitted by "
+            "the assertions in it",
+            "too deep",
+        )
+    # The registry's own limit on where in a chain this client may stand, which
+    # the server applies before it looks at the assertion.
+    allowed_depth = audit.depth_limits.get(hop["client_id"])
+    if allowed_depth is not None and chain.depth > min(allowed_depth, MAX_CHAIN_DEPTH):
+        raise _HopFail(
+            f"{hop['client_id']!r} receives authority {chain.depth} hops deep, and the "
+            f"registry allows it at most {allowed_depth}",
+            "too deep for this client",
+        )
+
+
+def _check_scope(grant: dict[str, Any], hop: dict[str, Any], chain: _Chain) -> set[str]:
+    """The token's scope, inside what was delegated and what came before."""
+    granted_raw = grant.get("scope")
+    if not isinstance(granted_raw, str):
+        raise _HopFail("assertion's granted scope is not a string", "bad grant")
+    granted = {name for name in granted_raw.split(" ") if name}
+    if not all(_SCOPE_TOKEN.fullmatch(name) for name in granted):
+        raise _HopFail(
+            "assertion's granted scope is not a list of scopes separated by spaces", "bad grant"
+        )
+    token_scope = _scope_of(hop) or set()
+    if not token_scope <= granted:
+        raise _HopFail(
+            f"token carries scope {sorted(token_scope)} beyond the {sorted(granted)} "
+            "that was delegated",
+            "scope exceeds delegation",
+        )
+    if not token_scope <= chain.previous_scope:
+        raise _HopFail(
+            f"scope {sorted(token_scope)} is wider than the previous hop's "
+            f"{sorted(chain.previous_scope)} — scope may only narrow",
+            "scope widened",
+        )
+    return token_scope
+
+
+def _check_as_of(newest: dict[str, Any], as_of: datetime, skew: int, result: Result) -> None:
+    """The moment the auditor knows about falls inside the newest token's life."""
+    begins = _parse_time(newest.get("issued_at"))
+    ends = _parse_time(newest.get("expires_at"))
+    if begins is None or ends is None:  # unreachable, as above
+        result.fail("newest record has no usable times")
+        raise _Stop
+    moment = as_of.timestamp()
+    if not (begins.timestamp() - skew <= moment <= ends.timestamp() + skew):
+        result.fail(
+            f"the newest token was not live at {as_of.isoformat()}: its record runs "
+            f"{begins.isoformat()} to {ends.isoformat()}"
+        )
+        raise _Stop
 
 
 def _signed_view(record: dict[str, Any]) -> dict[str, Any]:
@@ -1043,7 +1310,7 @@ def _check_tokens(
     result: Result,
     *,
     skew: int,
-    clients: list[tuple[str, Any]],
+    owners: dict[tuple[Any, ...], str],
 ) -> None:
     """Tie records to access tokens the token service signed.
 
@@ -1074,8 +1341,11 @@ def _check_tokens(
         # RFC 9068 s2.1. A key that signs access tokens may sign other things
         # some day; only an access token is evidence of an access token.
         typ = header.get("typ")
-        if not isinstance(typ, str) or typ.lower() != ACCESS_TOKEN_TYP:
+        if _media_type(typ) != ACCESS_TOKEN_TYP:
             result.fail(f"{label} has typ {typ!r}; it is not an access token")
+            raise _Stop
+        if _needs_an_extension(header):
+            result.fail(f"{label} asks for an extension the token service does not use")
             raise _Stop
 
         kid = header.get("kid")
@@ -1090,7 +1360,7 @@ def _check_tokens(
         # A client's key in the service's key set would let that client sign as
         # the service, and it only takes handing the verifier the wrong file.
         # The verifier holds every client key, so it can tell.
-        owner = next((name for name, known in clients if _same_public_key(key, known)), None)
+        owner = owners.get(_numbers_of(key))
         if owner is not None:
             result.fail(
                 f"{label} is signed with a key that is also client {owner!r}'s. A service "
@@ -1124,7 +1394,7 @@ def _check_tokens(
 
         jti = claims.get("jti")
         record = by_jti.get(jti) if isinstance(jti, str) else None
-        if record is None:
+        if record is None or not isinstance(jti, str):
             result.fail(
                 f"{label} ({jti!r}) is genuine but belongs to no record in this bundle; it is "
                 "evidence for some other token"
@@ -1173,6 +1443,12 @@ def _render(result: Result, bundle: Any) -> str:
             lines.append(f"  [{i}] {mark} {who}")
             if hop.get("verified"):
                 lines.append(f"           scope: {' '.join(hop.get('scope') or []) or '(none)'}")
+                if hop.get("limited_to_token"):
+                    lines.append(f"           limit: from token {hop['limited_to_token']} only")
+                if hop.get("limited_to_resources"):
+                    lines.append(
+                        f"           limit: to {' '.join(hop['limited_to_resources'])} only"
+                    )
                 lines.append(f"           link:  {hop.get('chain_hash')}")
             else:
                 lines.append(f"           error: {hop.get('error')}")
@@ -1202,7 +1478,8 @@ def _render(result: Result, bundle: Any) -> str:
             lines.append("")
             lines.append("       Still on the server's word: whether anything was revoked, and,")
             lines.append("       for each record not marked as matched by a signed token, its")
-            lines.append("       identifier, audience, times and exact scope.")
+            lines.append("       identifier, audience, times and exact scope, and the key it is")
+            lines.append("       bound to, if any.")
         elif result.server_signed:
             lines.append("       The token service signed a token for each record marked above.")
             lines.append("       None was supplied for the newest record, so this does not show")
@@ -1212,11 +1489,13 @@ def _render(result: Result, bundle: Any) -> str:
             lines.append("")
             lines.append("       Still on the server's word: whether anything was revoked, and,")
             lines.append("       for each record not marked, that its token was issued at all,")
-            lines.append("       its identifier, audience, times and exact scope.")
+            lines.append("       its identifier, audience, times and exact scope, and the key")
+            lines.append("       it is bound to, if any.")
         else:
             lines.append("       Taken on the server's word, because no delegator signs them:")
             lines.append("       that these tokens were issued at all, and their identifiers;")
-            lines.append("       each token's audience and times, and whether it was revoked;")
+            lines.append("       each token's audience and times, the key it is bound to, if")
+            lines.append("       any, and whether it was revoked;")
             lines.append("       the first token's scope, and each later token's exact scope")
             lines.append("       within what was delegated.")
             lines.append("")
@@ -1268,14 +1547,32 @@ def keys_from_registry(registry: Any, *, include_inactive: bool = False) -> dict
     return trusted
 
 
+def clients_in_registry(registry: Any, *, include_inactive: bool = False) -> set[str]:
+    """The clients a record may name: every registered one that is active."""
+    clients = registry.get("clients") if isinstance(registry, dict) else None
+    return {
+        client_id
+        for client_id, entry in (clients if isinstance(clients, dict) else {}).items()
+        if isinstance(entry, dict) and (include_inactive or entry.get("active", True) is True)
+    }
+
+
 def scope_limits_from_registry(registry: Any) -> dict[str, set[str]]:
-    """client id -> the scopes the registry lets that client hold."""
+    """client id -> the scopes the registry lets that client hold.
+
+    ``null`` is none, as it is for the server. Anything else that is not a list
+    is a file the server would not start with, and is refused here too: reading
+    it as "no limit" is the one answer nobody can have meant.
+    """
     clients = registry.get("clients") if isinstance(registry, dict) else None
     limits: dict[str, set[str]] = {}
     for client_id, entry in (clients if isinstance(clients, dict) else {}).items():
-        allowed = entry.get("allowed_scopes", []) if isinstance(entry, dict) else []
-        if isinstance(allowed, list):
-            limits[client_id] = {scope for scope in allowed if isinstance(scope, str)}
+        allowed = entry.get("allowed_scopes") if isinstance(entry, dict) else None
+        if allowed is None:
+            allowed = []
+        if not isinstance(allowed, list) or not all(isinstance(scope, str) for scope in allowed):
+            raise ValueError(f"{client_id}: allowed_scopes is not a list of strings")
+        limits[client_id] = set(allowed)
     return limits
 
 
@@ -1289,8 +1586,9 @@ def depth_limits_from_registry(registry: Any) -> dict[str, int]:
     limits: dict[str, int] = {}
     for client_id, entry in (clients if isinstance(clients, dict) else {}).items():
         depth = entry.get("max_delegation_depth", 0) if isinstance(entry, dict) else 0
-        if isinstance(depth, int) and not isinstance(depth, bool):
-            limits[client_id] = depth
+        if not isinstance(depth, int) or isinstance(depth, bool):
+            raise ValueError(f"{client_id}: max_delegation_depth is not a whole number")
+        limits[client_id] = depth
     return limits
 
 
@@ -1324,6 +1622,43 @@ def client_ends_from_registry(registry: Any) -> dict[str, datetime]:
             except (ValueError, OverflowError) as exc:
                 raise ValueError(f"{client_id}: valid_until cannot be read: {exc}") from exc
     return ends
+
+
+def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Refuse a JSON object that says one thing twice.
+
+    The standard parser keeps the last of two members with one name. Another
+    reader of the same file, the server included, may refuse it or keep the
+    first, and then two people looking at one file are looking at two.
+    """
+    seen: dict[str, Any] = {}
+    for name, value in pairs:
+        if name in seen:
+            raise ValueError(f"{name!r} appears twice in the same object")
+        seen[name] = value
+    return seen
+
+
+def _read_text(path: Path) -> str:
+    # "utf-8-sig": Windows tools put a byte-order mark in front of UTF-8, and a
+    # genuine token saved that way is still a genuine token.
+    try:
+        return path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ValueError(
+            f"{path}: not UTF-8 text. A file written with `>` in Windows PowerShell is UTF-16; "
+            "write it with `| Out-File -Encoding utf8` instead"
+        ) from exc
+
+
+def _read_json(path: Path) -> Any:
+    text = _read_text(path)
+    try:
+        return json.loads(text, object_pairs_hook=_no_duplicates)
+    except RecursionError as exc:
+        raise ValueError(f"{path}: nested too deeply to be read") from exc
+    except ValueError as exc:
+        raise ValueError(f"{path}: not usable JSON: {exc}") from exc
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1403,30 +1738,33 @@ def main(argv: list[str] | None = None) -> int:
     limits: dict[str, set[str]] | None = None
     depths: dict[str, int] | None = None
     ends: dict[str, datetime] | None = None
+    registered: set[str] | None = None
+    everyone: Any = None
     tokens: list[str] | None = None
     server_keys: Any = None
     issuer = args.issuer.rstrip("/")  # the server drops a trailing slash too
     try:
-        # "utf-8-sig": Windows tools put a byte-order mark in front of UTF-8, and
-        # a genuine token saved that way is still a genuine token.
-        bundle = json.loads(args.bundle.read_text(encoding="utf-8-sig"))
+        bundle = _read_json(args.bundle)
         if args.token:
-            tokens = [path.read_text(encoding="utf-8-sig").strip() for path in args.token]
-            server_keys = json.loads(args.server_keys.read_text(encoding="utf-8-sig"))
+            tokens = [_read_text(path).strip() for path in args.token]
+            server_keys = _read_json(args.server_keys)
             if not isinstance(server_keys, dict) or not isinstance(server_keys.get("keys"), list):
                 raise ValueError("--server-keys must be a JWK Set: an object with a 'keys' list")
         if args.keys:
-            trusted = json.loads(args.keys.read_text(encoding="utf-8-sig"))
+            trusted = _read_json(args.keys)
             if not isinstance(trusted, dict):
                 raise ValueError("--keys must be an object mapping client id to a JWK Set")
         else:
-            registry = json.loads(args.registry.read_text(encoding="utf-8-sig"))
+            registry = _read_json(args.registry)
             trusted = keys_from_registry(registry, include_inactive=args.include_inactive)
+            everyone = keys_from_registry(registry, include_inactive=True)
             limits = scope_limits_from_registry(registry)
             depths = depth_limits_from_registry(registry)
             ends = client_ends_from_registry(registry)
-    except (OSError, json.JSONDecodeError, ValueError, RecursionError) as exc:
-        print(f"cannot read input: {type(exc).__name__}: {exc}", file=sys.stderr)
+            registered = clients_in_registry(registry, include_inactive=args.include_inactive)
+    except (OSError, ValueError) as exc:
+        # Some of what these messages quote came out of the files.
+        print(_one_line(f"cannot read input: {exc}"), file=sys.stderr)
         return 2
     if args.skew < 0:
         print("--skew must not be negative", file=sys.stderr)
@@ -1449,6 +1787,8 @@ def main(argv: list[str] | None = None) -> int:
         require_bound=args.require_bound,
         depth_limits=depths,
         client_ends=ends,
+        registered=registered,
+        all_client_keys=everyone,
     )
 
     if args.json:

@@ -95,7 +95,6 @@ def test_evidence_the_server_accepted_within_its_clock_tolerance_verifies(offset
     bundle = build_bundle(
         claims_of(response.json()["access_token"])["jti"],
         store=app.state.token_store,
-        assertion_store=app.state.assertion_store,
         registry=world["registry"],
         settings=settings,
     )

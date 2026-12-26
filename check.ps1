@@ -15,6 +15,10 @@ Write-Host "`n=== ruff lint ===" -ForegroundColor Cyan
 & $py -m ruff check .
 if ($LASTEXITCODE -ne 0) { $failed += "lint" }
 
+Write-Host "`n=== types ===" -ForegroundColor Cyan
+& $py -m mypy
+if ($LASTEXITCODE -ne 0) { $failed += "types" }
+
 Write-Host "`n=== unit tests ===" -ForegroundColor Cyan
 & $py -m pytest tests/unit
 if ($LASTEXITCODE -ne 0) { $failed += "unit" }

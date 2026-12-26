@@ -17,7 +17,7 @@ which is also what RFC 8414 requires when ``private_key_jwt`` is offered.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import Any
 
 from .config import SUPPORTED_SIGNING_ALGS, Settings
@@ -47,7 +47,7 @@ def authorization_server_metadata(
     *,
     endpoints: Mapping[str, str],
     grant_types: Sequence[str] | None = None,
-    scopes: Sequence[str] = (),
+    scopes: Collection[str] = (),
 ) -> dict[str, Any]:
     """Build the metadata document.
 
@@ -73,17 +73,18 @@ def authorization_server_metadata(
 
     doc: dict[str, Any] = {
         "issuer": settings.issuer,
-        # Empty, not absent: there is no front channel, but RFC 8414 lists this
-        # member as required. See ADR 0001 for why empty rather than omitted.
+        # Empty, not absent: there is no front channel, but RFC 8414 s2 lists
+        # this member as REQUIRED. s3.2 says that a claim with zero elements
+        # MUST be omitted. Both cannot be obeyed here, and a client that finds a
+        # required member missing may refuse the document; see ADR 0001. Every
+        # other member with nothing in it is left out.
         "response_types_supported": [],
-        # Also empty, which overrides the RFC default of ["query", "fragment"].
-        # Those modes only have meaning at an authorization endpoint.
-        "response_modes_supported": [],
-        "code_challenge_methods_supported": [],
-        # The scopes some registered client may actually hold, not a wish list.
-        "scopes_supported": sorted(scopes),
         "service_documentation": settings.service_documentation,
     }
+
+    if scopes:
+        # The scopes some registered client may actually hold, not a wish list.
+        doc["scopes_supported"] = sorted(scopes)
 
     doc.update(dict(endpoints))
 

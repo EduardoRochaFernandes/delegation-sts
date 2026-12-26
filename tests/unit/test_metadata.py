@@ -42,8 +42,9 @@ def test_no_authorization_endpoint_is_advertised(settings: Settings) -> None:
     doc = _doc(settings)
     assert "authorization_endpoint" not in doc
     assert doc["response_types_supported"] == []
-    assert doc["response_modes_supported"] == []
-    assert doc["code_challenge_methods_supported"] == []
+    # RFC 8414 s3.2: "Claims with zero elements MUST be omitted". The one above
+    # is the exception, because s2 makes that member REQUIRED.
+    assert [name for name, value in doc.items() if value == []] == ["response_types_supported"]
 
 
 def test_nothing_unimplemented_is_advertised(settings: Settings) -> None:

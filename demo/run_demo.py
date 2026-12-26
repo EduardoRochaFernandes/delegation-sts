@@ -22,7 +22,6 @@ from demo.resource_server import Refused, check_request
 from sts.app import create_app
 from sts.clients import ClientRegistry
 from sts.config import TOKEN_EXCHANGE_GRANT, Settings
-from sts.delegation import AssertionStore
 from sts.evidence import build_bundle, trusted_keys_from_registry
 from sts.metadata import ACCESS_TOKEN_TYPE
 from sts.replay import JtiCache
@@ -71,14 +70,13 @@ def main() -> int:
             }
         }
     )
-    tokens, assertions = TokenStore(), AssertionStore()
+    tokens = TokenStore()
     http = TestClient(
         create_app(
             settings=settings,
             registry=registry,
             jti_cache=JtiCache(),
             token_store=tokens,
-            assertion_store=assertions,
         )
     )
 
@@ -152,7 +150,6 @@ def main() -> int:
     bundle = build_bundle(
         c3["jti"],
         store=tokens,
-        assertion_store=assertions,
         registry=registry,
         settings=settings,
     )

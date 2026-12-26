@@ -20,7 +20,7 @@ from joserfc.jwk import ECKey
 from sts.app import create_app
 from sts.clients import ClientRegistry
 from sts.config import TOKEN_EXCHANGE_GRANT
-from sts.delegation import AssertionStore, link_hash
+from sts.delegation import link_hash
 from sts.keystore import KeyStore
 from sts.metadata import ACCESS_TOKEN_TYPE
 from sts.replay import JtiCache
@@ -67,14 +67,13 @@ def proving(proving_settings):
             }
         }
     )
-    token_store, assertion_store = TokenStore(), AssertionStore()
+    token_store = TokenStore()
     http = TestClient(
         create_app(
             settings=proving_settings,
             registry=registry,
             jti_cache=JtiCache(),
             token_store=token_store,
-            assertion_store=assertion_store,
         )
     )
     return {
@@ -84,7 +83,6 @@ def proving(proving_settings):
         "frontend": frontend,
         "backend": backend,
         "tokens": token_store,
-        "assertions": assertion_store,
     }
 
 
@@ -656,7 +654,7 @@ def test_an_assertion_from_a_deactivated_delegator_is_refused(proving_settings) 
     # subject token at all, and the test would pass for the wrong reason. That is
     # exactly what the first version of this test did.
     keys = KeyStore(alg="ES256", retirement_grace_seconds=3600)
-    tokens, assertions = TokenStore(), AssertionStore()
+    tokens = TokenStore()
     http = TestClient(
         create_app(
             settings=proving_settings,
@@ -664,7 +662,6 @@ def test_an_assertion_from_a_deactivated_delegator_is_refused(proving_settings) 
             registry=live,
             jti_cache=JtiCache(),
             token_store=tokens,
-            assertion_store=assertions,
         )
     )
     body = agent.form(proving_settings, grant_type="client_credentials")
@@ -694,7 +691,6 @@ def test_an_assertion_from_a_deactivated_delegator_is_refused(proving_settings) 
             registry=deactivated,
             jti_cache=JtiCache(),
             token_store=tokens,
-            assertion_store=assertions,
         )
     )
     exchange = frontend.form(proving_settings, grant_type=TOKEN_EXCHANGE_GRANT)
@@ -823,7 +819,6 @@ def test_a_multi_key_delegator_must_name_the_key_that_signed(proving_settings) -
             registry=registry,
             jti_cache=JtiCache(),
             token_store=TokenStore(),
-            assertion_store=AssertionStore(),
         )
     )
     body = agent.form(proving_settings, grant_type="client_credentials")

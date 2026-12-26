@@ -17,7 +17,6 @@ from fastapi.testclient import TestClient
 from sts.app import create_app
 from sts.clients import ClientRegistry
 from sts.config import TOKEN_EXCHANGE_GRANT, Settings
-from sts.delegation import AssertionStore
 from sts.evidence import build_bundle, trusted_keys_from_registry
 from sts.keystore import KeyStore
 from sts.metadata import ACCESS_TOKEN_TYPE
@@ -60,7 +59,7 @@ def build_chain(*, client_alg: str = "ES256", server_alg: str = "ES256") -> dict
             }
         }
     )
-    tokens, assertions = TokenStore(), AssertionStore()
+    tokens = TokenStore()
     keystore = KeyStore(alg=server_alg)
     http = TestClient(
         create_app(
@@ -68,7 +67,6 @@ def build_chain(*, client_alg: str = "ES256", server_alg: str = "ES256") -> dict
             keystore=keystore,
             registry=registry,
             token_store=tokens,
-            assertion_store=assertions,
         )
     )
 
@@ -113,7 +111,6 @@ def build_chain(*, client_alg: str = "ES256", server_alg: str = "ES256") -> dict
         "bundle": build_bundle(
             claims_of(t3)["jti"],
             store=tokens,
-            assertion_store=assertions,
             registry=registry,
             settings=settings,
         ),
@@ -124,5 +121,4 @@ def build_chain(*, client_alg: str = "ES256", server_alg: str = "ES256") -> dict
         # For tests that need to sign as the service, or to export another chain.
         "keystore": keystore,
         "token_store": tokens,
-        "assertion_store": assertions,
     }

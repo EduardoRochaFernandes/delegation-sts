@@ -14,6 +14,7 @@ step() {
 
 step "format"   "$py" -m ruff format --check .
 step "lint"     "$py" -m ruff check .
+step "types"    "$py" -m mypy
 step "unit"     "$py" -m pytest tests/unit
 step "negative" "$py" -m pytest tests/negative
 step "interop+differential" "$py" -m pytest tests/interop tests/differential

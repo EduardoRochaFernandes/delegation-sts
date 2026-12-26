@@ -34,6 +34,8 @@ import threading
 from collections import defaultdict
 from datetime import UTC, datetime
 
+from .expiry import ExpiryQueue
+
 #: Upper bound on tracked assertions across all clients.
 DEFAULT_MAX_ENTRIES = 50_000
 
@@ -66,6 +68,7 @@ class JtiCache:
         self._max_entries = max_entries
         self._max_per_client = min(max_entries_per_client, max_entries)
         self._seen: dict[tuple[str, str], datetime] = {}
+        self._expiring: ExpiryQueue[tuple[str, str]] = ExpiryQueue()
         self._per_client: dict[str, int] = defaultdict(int)
         #: Who an entry is counted against, where that is not the first half of
         #: its key. See ``claim(charge_to=...)``.
@@ -95,11 +98,12 @@ class JtiCache:
             return self._purge_locked(now)
 
     def _purge_locked(self, now: datetime) -> int:
-        stale = [key for key, retain_until in self._seen.items() if retain_until <= now]
-        for key in stale:
+        dropped = 0
+        while (key := self._expiring.pop_expired(now)) is not None:
             del self._seen[key]
             self._uncount_locked(key)
-        return len(stale)
+            dropped += 1
+        return dropped
 
     def _uncount_locked(self, key: tuple[str, str]) -> None:
         """Give back the quota an entry was holding."""
@@ -152,6 +156,8 @@ class JtiCache:
                     return False
                 # The retention window has closed; this jti may be used again.
                 del self._seen[key]
+                # Or the purge below finds it again and looks for what is gone.
+                self._expiring.remove(key)
                 self._uncount_locked(key)
 
             if (
@@ -174,6 +180,7 @@ class JtiCache:
                 )
 
             self._seen[key] = retain_until
+            self._expiring.add(key, retain_until)
             if owner != client_id:
                 self._charged[key] = owner
             self._per_client[owner] = self._per_client.get(owner, 0) + 1
@@ -185,6 +192,7 @@ class JtiCache:
         never reachable from anything a client chooses."""
         with self._lock:
             if self._seen.pop((client_id, jti), None) is not None:
+                self._expiring.remove((client_id, jti))
                 self._uncount_locked((client_id, jti))
 
 

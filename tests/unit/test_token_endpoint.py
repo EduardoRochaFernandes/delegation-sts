@@ -44,11 +44,12 @@ def test_an_invalid_assertion_gets_400_invalid_client(
     assert response.json()["error"] == "invalid_client"
 
 
-def test_a_missing_assertion_gets_400_invalid_request(client: TestClient) -> None:
+def test_a_missing_assertion_gets_400_invalid_client(client: TestClient) -> None:
+    """RFC 6749 s5.2 lists "no client authentication included" under it."""
     response = client.post("/token", data={"grant_type": "client_credentials"})
 
     assert response.status_code == 400
-    assert response.json()["error"] == "invalid_request"
+    assert response.json()["error"] == "invalid_client"
 
 
 def test_error_responses_are_never_cached(
@@ -168,7 +169,7 @@ def test_assertion_type_must_be_the_rfc7523_urn(
     response = client.post("/token", data=body)
 
     assert response.status_code == 400
-    assert response.json()["error"] == "invalid_request"
+    assert response.json()["error"] == "invalid_client"
     assert CLIENT_ASSERTION_TYPE in response.json()["error_description"]
 
 

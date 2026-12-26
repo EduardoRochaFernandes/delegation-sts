@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import os
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
@@ -25,28 +26,32 @@ from fastapi import Depends, FastAPI, Form, Request, Response
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from pydantic_settings import SettingsError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from . import __version__
 from .clientauth import authenticate_client
 from .clients import Client, ClientRegistry
-from .config import TOKEN_EXCHANGE_GRANT, Settings
-from .delegation import AssertionStore, release_delegation_assertion
+from .config import TOKEN_EXCHANGE_GRANT, Settings, explain, unknown_variables
+from .delegation import release_delegation_assertion
 from .dpop import DPOP_TOKEN_TYPE, InvalidDPoPProof, consume_dpop_proof, verify_dpop_proof
 from .errors import (
+    InvalidClient,
     InvalidRequest,
     InvalidTarget,
     OAuthError,
-    TemporarilyUnavailable,
+    ServerError,
+    UnsupportedAuthenticationScheme,
     UnsupportedGrantType,
 )
-from .evidence import build_bundle
+from .evidence import EvidenceIncomplete, build_bundle
 from .exchange import validate_exchange
 from .keystore import KeyStore
 from .metadata import ACCESS_TOKEN_TYPE, authorization_server_metadata
-from .replay import JtiCache, ReplayCacheFull
+from .replay import JtiCache
 from .tokens import (
+    IssuedToken,
     TokenStore,
     introspection_response,
     issue_access_token,
@@ -100,6 +105,10 @@ class _OneLinePerEvent(logging.Filter):
 if not any(isinstance(existing, _OneLinePerEvent) for existing in audit.filters):
     audit.addFilter(_OneLinePerEvent())
 
+#: RFC 9110 s9.1: a general-purpose server MUST support GET *and* HEAD. The
+#: framework registers only the one it is told about.
+_READ = ["GET", "HEAD"]
+
 #: Longest request path written to the audit log.
 MAX_LOGGED_PATH = 200
 
@@ -146,6 +155,11 @@ def configure_logging(level: str = "INFO") -> None:
 #: at most three JWTs of a few kilobytes each.
 MAX_BODY_BYTES = 64 * 1024
 
+#: Most form parameters read. The longest request this server defines has
+#: fifteen. The framework has a limit of its own, of a thousand, and only in its
+#: later versions.
+MAX_PARAMETERS = 100
+
 _FORM = b"application/x-www-form-urlencoded"
 _TOO_LARGE = "sts.body_too_large"
 
@@ -181,12 +195,22 @@ class _RequestGuard:
             return
 
         headers = dict(scope["headers"])
+        # A dict keeps the last of two headers with one name, and the framework
+        # behind this guard reads the first: the guard would approve one body
+        # type and another would be parsed.
+        names = [name for name, _ in scope["headers"]]
+        repeated = names.count(b"content-type") > 1 or names.count(b"content-length") > 1
         content_type = headers.get(b"content-type", b"").split(b";")[0].strip().lower()
         declared = headers.get(b"content-length")
         has_body = b"transfer-encoding" in headers or declared not in (None, b"0")
 
         refusal: InvalidRequest | None = None
-        if has_body and content_type != _FORM:
+        if repeated:
+            refusal = InvalidRequest(
+                "Content-Type and Content-Length may be sent once each",
+                reason_code="header_repeated",
+            )
+        elif has_body and content_type != _FORM:
             refusal = InvalidRequest(
                 "the request body must be application/x-www-form-urlencoded",
                 reason_code="content_type_unsupported",
@@ -217,21 +241,46 @@ class _RequestGuard:
         await self.app(scope, limited, send)
 
 
-async def _reject_repeated_parameters(request: Request) -> None:
-    """RFC 6749 s3.2: request parameters MUST NOT be included more than once.
+async def _check_form(request: Request) -> None:
+    """What RFC 6749 says about any request, before one parameter is read.
 
-    Without this the last value silently won, so two parties reading the same
-    request could disagree about which resource or token it named.
+    s3.2: request parameters MUST NOT be included more than once. Without this
+    the last value silently won, so two parties reading the same request could
+    disagree about which resource or token it named.
+
+    s2.3: a client MUST NOT use more than one authentication method in a
+    request, and s5.2 says what the answer is. This server used to ignore an
+    ``Authorization`` header and a ``client_secret``, so a client that sent a
+    secret by mistake was told only that an assertion was missing, or was
+    authenticated by the assertion while its secret went on travelling.
     """
+    if request.method != "POST":
+        return
     form = await request.form()
     if request.scope.get(_TOO_LARGE):
         raise InvalidRequest("the request body is too large", reason_code="body_too_large")
-    keys = [key for key, _ in form.multi_items()]
-    repeated = sorted({key for key in keys if keys.count(key) > 1})
+    keys = Counter(key for key, _ in form.multi_items())
+    if keys.total() > MAX_PARAMETERS:
+        raise InvalidRequest("too many parameters", reason_code="parameters_too_many")
+    repeated = sorted(key for key, times in keys.items() if times > 1)
     if repeated:
         raise InvalidRequest(
             f"parameter(s) sent more than once: {', '.join(repeated)}",
             reason_code="parameter_repeated",
+        )
+    authorization = request.headers.get("authorization")
+    methods = sum((authorization is not None, "client_secret" in keys, "client_assertion" in keys))
+    if methods > 1:
+        raise InvalidRequest(
+            "more than one client authentication method was used; send only client_assertion",
+            reason_code="client_auth_methods_multiple",
+        )
+    if authorization is not None:
+        raise UnsupportedAuthenticationScheme(authorization)
+    if "client_secret" in keys:
+        raise InvalidClient(
+            "client_secret_unsupported",
+            "client_secret is not supported; authenticate with private_key_jwt",
         )
 
 
@@ -241,7 +290,6 @@ def create_app(
     registry: ClientRegistry | None = None,
     jti_cache: JtiCache | None = None,
     token_store: TokenStore | None = None,
-    assertion_store: AssertionStore | None = None,
 ) -> FastAPI:
     """Build the application. Every dependency is injectable for tests."""
     if settings is None:
@@ -269,8 +317,6 @@ def create_app(
             max_entries=settings.replay_cache_max_entries,
             max_entries_per_client=settings.replay_cache_max_entries_per_client,
         )
-    if assertion_store is None:
-        assertion_store = AssertionStore()
     if token_store is None:
         token_store = TokenStore(
             max_tokens=settings.token_store_max,
@@ -286,7 +332,7 @@ def create_app(
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
-        dependencies=[Depends(_reject_repeated_parameters)],
+        dependencies=[Depends(_check_form)],
     )
     rotation_interval = timedelta(seconds=settings.key_rotation_interval_seconds)
     staging = timedelta(seconds=settings.key_staging_seconds)
@@ -324,7 +370,6 @@ def create_app(
                 )
     app.state.jti_cache = jti_cache
     app.state.token_store = token_store
-    app.state.assertion_store = assertion_store
 
     endpoints = {
         "jwks_uri": settings.jwks_uri,
@@ -380,11 +425,17 @@ def create_app(
             return await _oauth_error_handler(
                 request, InvalidRequest("the request is malformed", reason_code="request_malformed")
             )
+        audit.info(
+            "request_unroutable status=%d method=%s path=%s",
+            exc.status_code,
+            repr(request.method[:16]),
+            repr(request.url.path[:MAX_LOGGED_PATH]),
+        )
         return await http_exception_handler(request, exc)
 
     app.add_middleware(_RequestGuard)
 
-    @app.get(METADATA_PATH)
+    @app.api_route(METADATA_PATH, methods=_READ)
     def metadata() -> JSONResponse:
         return JSONResponse(
             authorization_server_metadata(
@@ -400,7 +451,7 @@ def create_app(
             headers={"Cache-Control": f"public, max-age={settings.metadata_cache_max_age_seconds}"},
         )
 
-    @app.get("/jwks.json")
+    @app.api_route("/jwks.json", methods=_READ)
     def jwks() -> JSONResponse:
         _maintain_keys()
         keystore.expire_due()
@@ -470,14 +521,17 @@ def create_app(
                 dpop_jkt=dpop_jkt,
             )
 
+        if not grant_type:
+            # RFC 6749 s5.2: a missing required parameter is `invalid_request`.
+            raise InvalidRequest("grant_type is required", reason_code="grant_type_missing")
         if grant_type != CLIENT_CREDENTIALS_GRANT:
-            raise UnsupportedGrantType(grant_type or "")
+            raise UnsupportedGrantType(grant_type)
 
         granted = resolve_scope(client, scope)
-        audience = resolve_audience(settings, resource)
+        target = resolve_audience(settings, resource)
         # The same answer as for a resource that does not exist: a client is not
         # told which resources there are that it may not have.
-        if not client.may_request(audience, strict=settings.require_audience_entitlements):
+        if not client.may_request(target, strict=settings.require_audience_entitlements):
             raise InvalidTarget("unknown resource", reason_code="target_not_entitled")
         access_token, record = issue_access_token(
             settings=settings,
@@ -485,7 +539,7 @@ def create_app(
             store=token_store,
             client=client,
             scope=granted,
-            audience=audience,
+            audience=target,
             dpop_jkt=dpop_jkt,
         )
         audit.info(
@@ -509,9 +563,20 @@ def create_app(
         # RFC 6749 §5.1: token responses must not be cached.
         return JSONResponse(body, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
 
+    def _presented(token: str | None) -> IssuedToken | None:
+        """The record of the token a request is about, if there is one.
+
+        A token this server does not know is an ordinary answer. A request that
+        names none is a mistake, and at ``/revoke`` a dangerous one: a client
+        that misspelt the parameter was told 200, and its token went on working.
+        """
+        if not token:
+            raise InvalidRequest("token is required", reason_code="token_missing")
+        return lookup_token(token, settings=settings, keystore=keystore, store=token_store)
+
     def _exchange(
         *,
-        actor,
+        actor: Client,
         subject_token: str | None,
         subject_token_type: str | None,
         actor_token: str | None,
@@ -542,30 +607,15 @@ def create_app(
             now=now,
             delegation_assertion=delegation_assertion,
             jti_cache=jti_cache,
-            assertion_store=assertion_store,
             dpop_jkt=dpop_jkt,
         )
         # From here the delegator's single-use assertion has been spent. If the
-        # token cannot be issued after all - a store or a quota is full - the
-        # request is answered 503 "retry", so everything is put back: the
-        # assertion is usable again and no evidence is kept of a hop that did not
-        # happen. Without this a 503 burned the signature it told the client to
-        # retry with.
-        recorded_here = False
+        # token cannot be issued after all - the store or a quota is full - the
+        # request is answered 503 "retry", so the assertion is made usable
+        # again. Without this a 503 burned the signature it told the client to
+        # retry with. The evidence is part of the token's record, so a hop that
+        # did not happen leaves none.
         try:
-            if request.assertion is not None and request.chain_hash is not None:
-                try:
-                    recorded_here = assertion_store.record(
-                        request.chain_hash,
-                        request.assertion,
-                        # The exchanged token never outlives its subject, so this
-                        # is the latest moment any token built on this hop can be
-                        # live.
-                        retain_until=request.subject.expires_at,
-                        now=now,
-                    )
-                except ReplayCacheFull as exc:
-                    raise TemporarilyUnavailable("assertion_store_full") from exc
             access_token, record = issue_exchanged_token(
                 settings=settings,
                 keystore=keystore,
@@ -579,13 +629,13 @@ def create_app(
                 depth_limit=request.depth_limit,
                 resource_limit=request.resource_limit,
                 dpop_jkt=dpop_jkt,
+                assertion=request.assertion.raw if request.assertion else None,
+                delegator=request.assertion.delegator if request.assertion else None,
                 now=now,
             )
         except OAuthError:
             if request.assertion is not None:
                 release_delegation_assertion(request.assertion, jti_cache=jti_cache)
-                if recorded_here and request.chain_hash is not None:
-                    assertion_store.discard(request.chain_hash)
             raise
         audit.info(
             "token_exchanged actor=%s subject=%s jti=%s from_jti=%s depth=%d aud=%s scope=%s "
@@ -639,15 +689,26 @@ def create_app(
         """
         caller = _authenticate(request, client_assertion, client_assertion_type, client_id)
 
-        record = lookup_token(token or "", settings=settings, keystore=keystore, store=token_store)
-        if record is not None and not caller.may_read(record.client_id, record.audience):
+        record = _presented(token)
+        if record is None:
+            audit.info("introspection_unknown caller=%s", caller.client_id)
+        elif not caller.may_read(record.client_id, record.audience):
             audit.info(
                 "introspection_denied caller=%s owner=%s", caller.client_id, record.client_id
             )
             record = None
 
+        answer = introspection_response(record, settings=settings, store=token_store)
+        if record is not None:
+            audit.info(
+                "token_introspected caller=%s owner=%s jti=%s active=%s",
+                caller.client_id,
+                record.client_id,
+                record.jti,
+                "yes" if answer["active"] else "no",
+            )
         return JSONResponse(
-            introspection_response(record, settings=settings, store=token_store),
+            answer,
             headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
         )
 
@@ -662,8 +723,8 @@ def create_app(
     ) -> Response:
         """RFC 7009 revocation.
 
-        Always answers 200, including for an unknown token or one belonging to
-        another client. RFC 7009 §2.2 requires it for an invalid token. For
+        Answers 200 for any token it is sent, including an unknown one or one
+        belonging to another client. RFC 7009 §2.2 requires it for an invalid token. For
         someone else's token §2.1 says the request "is refused and the client is
         informed"; this server deliberately does not inform, because doing so
         would confirm that the token exists.
@@ -676,11 +737,18 @@ def create_app(
         if token_type_hint is not None and token_type_hint not in SUPPORTED_TOKEN_TYPE_HINTS:
             audit.info("revocation_hint_ignored hint=%s", repr(token_type_hint[:32]))
 
-        record = lookup_token(token or "", settings=settings, keystore=keystore, store=token_store)
-        if record is not None and record.client_id == caller.client_id:
-            if token_store.revoke(record.jti):
-                audit.info("token_revoked client_id=%s jti=%s", caller.client_id, record.jti)
-        elif record is not None:
+        record = _presented(token)
+        if record is None:
+            audit.info("revocation_unknown caller=%s", caller.client_id)
+        elif record.client_id == caller.client_id:
+            changed = token_store.revoke(record.jti)
+            audit.info(
+                "%s client_id=%s jti=%s",
+                "token_revoked" if changed else "token_already_revoked",
+                caller.client_id,
+                record.jti,
+            )
+        else:
             audit.info("revocation_denied caller=%s owner=%s", caller.client_id, record.client_id)
 
         return Response(status_code=200, headers={"Cache-Control": "no-store"})
@@ -706,27 +774,33 @@ def create_app(
         as for a token that does not exist, so the endpoint cannot be used to
         discover whose chain a token belongs to.
 
-        Available for as long as the token record is retained. Records live in
-        process memory and are dropped once expired and under capacity pressure,
-        so an auditor who needs a bundle later should export it while the chain
-        is live. That is the same missing persistence as the signing keys, and
-        is recorded in docs/threat-model.md.
+        Available for as long as the token record is retained, and complete for
+        as long as it is available: ``TokenStore`` never discards a record that
+        another was derived from. Records live in process memory and are dropped
+        once expired and under capacity pressure, so an auditor who needs a
+        bundle later should export it while the chain is live. That is the same
+        missing persistence as the signing keys, and is recorded in
+        docs/threat-model.md.
         """
         caller = _authenticate(request, client_assertion, client_assertion_type, client_id)
 
-        record = lookup_token(token or "", settings=settings, keystore=keystore, store=token_store)
+        record = _presented(token)
         if record is None or not caller.may_read(record.client_id, record.audience):
             if record is not None:
                 audit.info("evidence_denied caller=%s owner=%s", caller.client_id, record.client_id)
             raise InvalidRequest("token is not valid", reason_code="evidence_not_available")
 
-        bundle = build_bundle(
-            record.jti,
-            store=token_store,
-            assertion_store=assertion_store,
-            registry=registry,
-            settings=settings,
-        )
+        try:
+            bundle = build_bundle(
+                record.jti, store=token_store, registry=registry, settings=settings
+            )
+        except EvidenceIncomplete as exc:
+            raise ServerError("evidence_incomplete") from exc
+        except KeyError as exc:
+            # Discarded since it was looked up, to make room for another.
+            raise InvalidRequest(
+                "token is not valid", reason_code="evidence_not_available"
+            ) from exc
         audit.info(
             "evidence_exported caller=%s jti=%s hops=%d",
             caller.client_id,
@@ -735,7 +809,7 @@ def create_app(
         )
         return JSONResponse(bundle, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
 
-    @app.get("/healthz")
+    @app.api_route("/healthz", methods=_READ)
     def healthz(response: Response) -> dict[str, str | int]:
         response.headers["Cache-Control"] = "no-store"
         now = datetime.now(UTC)
@@ -747,9 +821,17 @@ def create_app(
             "published_keys": len(keystore.published(now)),
             "registered_clients": len(registry),
             "live_tokens": token_store.live_count(now),
-            "recorded_hops": len(assertion_store),
+            "recorded_hops": token_store.recorded_hops,
         }
 
+    # The options that make the server refuse more. One that was meant to be on
+    # and is not looks, from outside, exactly like one that is.
+    enforced = [name for name in type(settings).model_fields if name.startswith("require_")]
+    logger.info(
+        "STS requires: %s; does not require: %s",
+        " ".join(n.removeprefix("require_") for n in enforced if getattr(settings, n)) or "-",
+        " ".join(n.removeprefix("require_") for n in enforced if not getattr(settings, n)) or "-",
+    )
     logger.info(
         "STS ready: issuer=%s alg=%s active_kid=%s clients=%d audiences=%d pid=%s",
         settings.issuer,
@@ -806,9 +888,22 @@ def _default_app() -> ASGIApp:
         _warn_if_multiprocess()
     except RuntimeError as misconfigured:
         return _refusing_app(str(misconfigured))
-    settings = Settings()
-    configure_logging(settings.log_level)
-    return create_app(settings)
+    configure_logging()
+    try:
+        settings = Settings()
+        configure_logging(settings.log_level)
+        for name, meant in unknown_variables().items():
+            logger.warning(
+                "%s is set and is not a setting of this server, so it does nothing%s",
+                name,
+                f"; did you mean {meant}?" if meant else "",
+            )
+        return create_app(settings)
+    except (ValueError, SettingsError) as exc:
+        # An operator's mistake, not a bug: say what it is, and exit. Raised as
+        # it was, it arrived at the end of sixty lines of the framework's own
+        # frames.
+        raise SystemExit(f"STS cannot start: {explain(exc)}") from None
 
 
 def __getattr__(name: str) -> ASGIApp:

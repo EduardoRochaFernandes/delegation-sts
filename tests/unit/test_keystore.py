@@ -141,7 +141,20 @@ def test_exactly_one_active_key_after_many_rotations() -> None:
     assert len([r for r in store.published() if r.status is KeyStatus.ACTIVE]) == 1
 
 
-def test_published_keys_are_strictly_newest_first() -> None:
+class _Clock(datetime):
+    """A clock that moves a second each time it is read. The real one moves in
+    steps of up to 15 ms on Windows, so keys made in a row share a time."""
+
+    reads = 0
+
+    @classmethod
+    def now(cls, tz=None):
+        cls.reads += 1
+        return datetime(2026, 6, 1, tzinfo=tz) + timedelta(seconds=cls.reads)
+
+
+def test_published_keys_are_strictly_newest_first(monkeypatch) -> None:
+    monkeypatch.setattr("sts.keystore.datetime", _Clock)
     store = _store()
     for _ in range(3):
         store.publish_next()

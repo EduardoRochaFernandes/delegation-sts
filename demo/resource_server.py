@@ -62,7 +62,8 @@ def _b64(raw: bytes) -> str:
 
 def thumbprint(jwk: dict[str, Any]) -> str:
     """RFC 7638: SHA-256 over the required members, in order, with no spaces."""
-    required = {"EC": ("crv", "kty", "x", "y"), "RSA": ("e", "kty", "n")}.get(jwk.get("kty"), ())
+    members = {"EC": ("crv", "kty", "x", "y"), "RSA": ("e", "kty", "n")}
+    required = members.get(str(jwk.get("kty")), ())
     if not required or any(not isinstance(jwk.get(name), str) for name in required):
         raise Refused("proof key is not an EC or RSA public key")
     canonical = json.dumps({name: jwk[name] for name in required}, separators=(",", ":"))
@@ -112,8 +113,14 @@ def check_request(  # noqa: C901, PLR0912 - a list of checks, in order
 
     :param service_keys: the token service's JWK Set, as fetched from its
         ``/jwks.json``.
+    :param dpop: the one ``DPoP`` header. With more than one in the request,
+        refuse it before calling this (RFC 9449 s4.3, check 1): a framework that
+        returns the first or the last has already hidden the other.
     :param seen_proofs: proof identifiers already used here. The caller keeps
-        it; this adds to it.
+        it; this adds to it, and never removes. A real server needs one that
+        forgets an identifier when its proof is too old to be accepted, that
+        all its processes share, and that tests and adds in one step: here two
+        threads with the same proof could both find it unused.
     :param require_bound: refuse bearer tokens altogether.
     """
     moment = (now or datetime.now(UTC)).timestamp()
@@ -155,10 +162,12 @@ def check_request(  # noqa: C901, PLR0912 - a list of checks, in order
         )
     except Exception as exc:  # noqa: BLE001 - wrong audience, wrong issuer, bad signature
         raise Refused(f"token does not verify: {exc}") from exc
-    expires, issued_at = claims.get("exp"), claims.get("iat")
-    for value in (expires, issued_at):
+    times: list[float] = []
+    for value in (claims.get("exp"), claims.get("iat")):
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise Refused("token has no usable times")
+        times.append(value)
+    expires, issued_at = times
     if moment > expires + CLOCK_SKEW_SECONDS:
         raise Refused("token has expired")
     if moment < issued_at - CLOCK_SKEW_SECONDS:

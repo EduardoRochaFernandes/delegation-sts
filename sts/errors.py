@@ -9,9 +9,21 @@ cannot be used to probe which clients exist or why a key was rejected. The
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from fastapi.responses import JSONResponse
+
+#: RFC 6749 s5.2: the characters an ``error_description`` may hold.
+_NOT_ALLOWED_IN_DESCRIPTION = re.compile(r"[^\x20\x21\x23-\x5B\x5D-\x7E]")
+
+
+def _describable(text: str) -> str:
+    """A description in the characters the RFC allows.
+
+    Several descriptions quote what the caller sent, which can hold anything.
+    """
+    return _NOT_ALLOWED_IN_DESCRIPTION.sub("?", text.replace('"', "'"))
 
 
 class OAuthError(Exception):
@@ -37,11 +49,16 @@ class OAuthError(Exception):
         self.claimed_client_id: str | None = None
 
     def to_response(self) -> JSONResponse:
-        body: dict[str, Any] = {"error": self.error, "error_description": self.description}
+        body: dict[str, Any] = {
+            "error": self.error,
+            "error_description": _describable(self.description),
+        }
         return JSONResponse(
             body,
             status_code=self.status_code,
-            # RFC 6749 §5.1: error responses must not be cached.
+            # RFC 6749 §5.1 requires this of any response with a token or other
+            # sensitive information in it. The error example in §5.2 carries it
+            # too, and there is no error here worth caching.
             headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
         )
 
@@ -56,7 +73,8 @@ class InvalidClient(OAuthError):
 
     The description is intentionally uniform across every cause: unknown client,
     inactive client, bad signature, replayed assertion and wrong audience all
-    look identical from outside.
+    look identical from outside. ``description`` is for the few that are about
+    the request alone, such as a missing parameter.
 
     Status 400, not 401. RFC 6749 §5.2 requires 401 only when the client
     attempted to authenticate via the ``Authorization`` header, and says the
@@ -67,20 +85,46 @@ class InvalidClient(OAuthError):
     ``docs/adr/0003-invalid-client-status-code.md``.
     """
 
-    def __init__(self, reason_code: str) -> None:
+    def __init__(self, reason_code: str, description: str = "client authentication failed") -> None:
         super().__init__(
             "invalid_client",
-            "client authentication failed",
+            description,
             status_code=400,
             reason_code=reason_code,
         )
 
 
+class UnsupportedAuthenticationScheme(OAuthError):
+    """The client tried to authenticate with the ``Authorization`` header.
+
+    The one case where RFC 6749 §5.2 requires a 401, with a ``WWW-Authenticate``
+    that matches the scheme the client used. The challenge names a scheme this
+    server does not offer, because the RFC asks for the client's own; what it
+    does offer is in the metadata, and the description says so.
+    """
+
+    def __init__(self, scheme: str) -> None:
+        super().__init__(
+            "invalid_client",
+            "HTTP authentication is not supported here; authenticate with private_key_jwt "
+            "(client_assertion_type and client_assertion in the request body)",
+            status_code=401,
+            reason_code="authorization_header_unsupported",
+        )
+        token = scheme.split(" ")[0]
+        self.scheme = token if re.fullmatch(r"[A-Za-z0-9-]{1,32}", token) else "Basic"
+
+    def to_response(self) -> JSONResponse:
+        response = super().to_response()
+        response.headers["WWW-Authenticate"] = f'{self.scheme} realm="token service"'
+        return response
+
+
 class InvalidScope(OAuthError):
     """RFC 6749 §5.2: the requested scope is invalid or exceeds what is granted."""
 
-    def __init__(self, description: str) -> None:
-        super().__init__("invalid_scope", description, status_code=400, reason_code="invalid_scope")
+    def __init__(self, description: str, *, reason_code: str = "invalid_scope") -> None:
+        super().__init__("invalid_scope", description, status_code=400, reason_code=reason_code)
 
 
 class InvalidSubjectToken(OAuthError):

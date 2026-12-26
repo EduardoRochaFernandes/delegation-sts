@@ -548,5 +548,5 @@ def test_exchange_requires_authentication(estate, multi_resource_settings) -> No
     )
 
     assert response.status_code == 400
-    assert response.json()["error"] == "invalid_request"
+    assert response.json()["error"] == "invalid_client"
     assert "access_token" not in response.text

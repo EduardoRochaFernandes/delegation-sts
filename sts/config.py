@@ -5,10 +5,16 @@ Values come from environment variables prefixed ``STS_`` or a local ``.env``.
 
 from __future__ import annotations
 
-from urllib.parse import urlparse
+import difflib
+import os
+import re
+from collections.abc import Mapping
+from pathlib import Path
+from urllib.parse import urlsplit
 
-from pydantic import model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from dotenv import dotenv_values
+from pydantic import ValidationError, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict, SettingsError
 
 #: Algorithms this STS will sign with.
 #:
@@ -29,6 +35,24 @@ TOKEN_EXCHANGE_GRANT = "urn:ietf:params:oauth:grant-type:token-exchange"  # noqa
 #: Hosts for which a plain ``http://`` issuer is tolerated, for local development.
 #: Matched against the parsed hostname, never as a string prefix.
 LOCAL_DEV_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _comparable(address: str) -> tuple[str, ...]:
+    """An address with the differences that do not matter removed: the case of
+    scheme and host, a default port, a slash at the end."""
+    try:
+        split = urlsplit(address)
+        port = split.port
+    except ValueError:
+        return (address,)
+    if not split.scheme or not split.hostname:
+        return (address,)
+    scheme = split.scheme.lower()
+    named_port = "" if port is None or port == _DEFAULT_PORTS.get(scheme) else str(port)
+    return (scheme, split.hostname.lower(), named_port, split.path.rstrip("/"), split.query)
 
 
 class Settings(BaseSettings):
@@ -144,6 +168,14 @@ class Settings(BaseSettings):
         self._validate_alg()
         self._validate_audiences()
         self._validate_key_timings()
+        for name in (
+            "replay_cache_max_entries",
+            "replay_cache_max_entries_per_client",
+            "token_store_max",
+            "token_store_max_per_client",
+        ):
+            if getattr(self, name) < 1:
+                raise ValueError(f"{name} must be at least 1")
         if not 1 <= self.dpop_proof_max_age_seconds <= 300:
             raise ValueError(
                 "dpop_proof_max_age_seconds must be between 1 and 300: a proof is for one "
@@ -163,19 +195,27 @@ class Settings(BaseSettings):
             )
 
     def _validate_issuer(self) -> None:
+        # The URL parser drops some of these quietly, and this string is compared
+        # byte for byte with the `aud` of every assertion.
+        if "@" in self.issuer:
+            # First, and without repeating the value: it may hold a password. It
+            # also stops http://localhost@evil.com, where a prefix check would
+            # see "localhost" and the host is evil.com.
+            raise ValueError("issuer must not contain userinfo")
+        if any(ch.isspace() or not ch.isprintable() for ch in self.issuer):
+            raise ValueError(f"issuer {self.issuer!r} contains a space or a control character")
         raw = self.issuer.rstrip("/")
-        parsed = urlparse(raw)
+        try:
+            parsed = urlsplit(raw)
+        except ValueError as exc:
+            raise ValueError(f"issuer {self.issuer!r} is not a URL: {exc}") from exc
 
         if parsed.scheme not in ("https", "http"):
             raise ValueError(f"issuer must be http or https, got scheme {parsed.scheme!r}")
-        if parsed.query or parsed.fragment:
+        if "?" in raw or "#" in raw:
             raise ValueError("issuer must not contain a query or fragment (RFC 8414 s2)")
-        if not parsed.hostname:
-            raise ValueError(f"issuer has no host: {self.issuer!r}")
-        if parsed.username or parsed.password:
-            # Blocks http://localhost@evil.com, where a prefix check would see
-            # "localhost" but the real host is evil.com.
-            raise ValueError("issuer must not contain userinfo")
+        if wrong := _why_not_a_url(raw):
+            raise ValueError(f"issuer {self.issuer!r} {wrong}")
         if parsed.path not in ("", "/"):
             # RFC 8414 s3 requires the well-known segment to be inserted between
             # host and path for a path-bearing issuer. This server serves the
@@ -202,17 +242,34 @@ class Settings(BaseSettings):
         start to be confused for one another.
         """
         reserved = {
-            self.evidence_endpoint,
-            self.issuer,
-            self.token_endpoint,
-            self.introspection_endpoint,
-            self.revocation_endpoint,
-            self.jwks_uri,
+            _comparable(address)
+            for address in (
+                self.issuer,
+                self.token_endpoint,
+                self.introspection_endpoint,
+                self.revocation_endpoint,
+                self.evidence_endpoint,
+                self.jwks_uri,
+                f"{self.issuer}/healthz",
+                f"{self.issuer}/.well-known/oauth-authorization-server",
+            )
         }
         for audience in self.resource_audiences:
             if not audience:
                 raise ValueError("resource_audiences must not contain an empty value")
-            if audience in reserved:
+            if any(ch.isspace() or not ch.isprintable() for ch in audience):
+                raise ValueError(
+                    f"resource audience {audience!r} contains a space or a control character"
+                )
+            if "#" in audience:
+                raise ValueError(
+                    f"resource audience {audience!r} has a fragment, which a resource "
+                    "identifier must not have (RFC 8707 s2)"
+                )
+            is_a_url = audience.lower().startswith(("https://", "http://"))
+            if is_a_url and (wrong := _why_not_a_url(audience)):
+                raise ValueError(f"resource audience {audience!r} {wrong}")
+            if _comparable(audience) in reserved:
                 raise ValueError(
                     f"resource audience {audience!r} is this server's own identifier or one "
                     "of its endpoints; an audience must name a resource server"
@@ -284,3 +341,72 @@ class Settings(BaseSettings):
     @property
     def evidence_endpoint(self) -> str:
         return f"{self.issuer}/evidence"
+
+
+#: A host name as it appears in a URL, or an IPv6 address in brackets.
+_HOST = re.compile(
+    r"(?=.{1,253}\Z)[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?"
+    r"(\.[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?)*"
+)
+
+
+def _why_not_a_url(address: str) -> str | None:
+    """What is wrong with the authority of this URL, or ``None``."""
+    try:
+        split = urlsplit(address)
+        port = split.port
+    except ValueError as exc:
+        return f"is not a URL: {exc}"
+    if not split.hostname:
+        return "has no host"
+    if port == 0:
+        return "has no valid port: 0"
+    # urlsplit has already checked what stands between brackets.
+    if "[" not in split.netloc and not _HOST.fullmatch(split.hostname):
+        return f"has a host that is not a host name: {split.hostname!r}"
+    return None
+
+
+#: Read by the tests and tools that ship with the project, not by the server.
+_NOT_SETTINGS = ("STS_KEYCLOAK_", "STS_MUTATE_")
+
+
+def unknown_variables(
+    environ: Mapping[str, str] | None = None, env_file: str | Path = ".env"
+) -> dict[str, str | None]:
+    """``STS_*`` names that are set and are not settings, each with the setting
+    it was probably meant to be.
+
+    ``Settings`` ignores a name it does not know, because a ``.env`` is often
+    shared. For a name that begins with this server's own prefix that is a
+    typing mistake, and ``STS_REQUIRE_DPOPS=true`` looks to whoever wrote it like
+    a server that requires DPoP.
+    """
+    names = set(os.environ if environ is None else environ)
+    if Path(env_file).is_file():
+        names |= set(dotenv_values(env_file))
+    known = {f"STS_{name.upper()}" for name in Settings.model_fields}
+    found: dict[str, str | None] = {}
+    for name in sorted(names):
+        upper = name.upper()
+        if upper.startswith("STS_") and upper not in known and not upper.startswith(_NOT_SETTINGS):
+            close = difflib.get_close_matches(upper, known, n=1, cutoff=0.8)
+            found[name] = close[0] if close else None
+    return found
+
+
+def explain(error: ValueError | SettingsError) -> str:
+    """A configuration error, in the words an operator needs and no others."""
+    if isinstance(error, ValidationError):
+        return "; ".join(
+            f"STS_{str(problem['loc'][0]).upper()}: {problem['msg']}"
+            if problem["loc"]
+            else str(problem["msg"]).removeprefix("Value error, ")
+            for problem in error.errors(include_url=False)
+        )
+    if isinstance(error, SettingsError) and "resource_audiences" in str(error):
+        return (
+            "STS_RESOURCE_AUDIENCES must be a JSON list, such as "
+            '["https://api.example.com/inventory"]'
+        )
+    return str(error)

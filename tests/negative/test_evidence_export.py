@@ -19,7 +19,6 @@ from joserfc.jwk import ECKey
 from sts.app import create_app
 from sts.clients import ClientRegistry
 from sts.config import TOKEN_EXCHANGE_GRANT
-from sts.delegation import AssertionStore
 from sts.evidence import trusted_keys_from_registry
 from sts.metadata import ACCESS_TOKEN_TYPE
 from sts.replay import JtiCache
@@ -72,7 +71,6 @@ def world(proving_settings):
             registry=registry,
             jti_cache=JtiCache(),
             token_store=TokenStore(),
-            assertion_store=AssertionStore(),
         )
     )
 
@@ -273,6 +271,18 @@ def test_exporting_does_not_alter_what_the_server_holds(world) -> None:
     assert first == second
     assert (before["live_tokens"], before["recorded_hops"]) == (3, 2)
     assert (after["live_tokens"], after["recorded_hops"]) == (3, 2)
+
+
+def test_a_record_that_goes_while_it_is_being_exported_is_not_a_crash(world, monkeypatch) -> None:
+    """Another client's request can take the room between the two look-ups."""
+
+    def gone(jti: str, **_: object) -> None:
+        raise KeyError(jti)
+
+    monkeypatch.setattr("sts.app.build_bundle", gone)
+    response = _export(world, world["backend"], world["tokens"][2])
+
+    assert (response.status_code, response.json()["error"]) == (400, "invalid_request")
 
 
 def test_a_health_probe_does_not_discard_expired_records(proving_settings) -> None:

@@ -34,7 +34,8 @@ from joserfc.jws import extract_compact
 
 from .clients import Client, ClientRegistry
 from .config import SUPPORTED_SIGNING_ALGS, Settings
-from .errors import InvalidClient, InvalidRequest, OAuthError, TemporarilyUnavailable
+from .errors import InvalidClient, OAuthError, TemporarilyUnavailable
+from .jose import INBOUND, media_type, needs_an_extension
 from .replay import MAX_JTI_LENGTH, JtiCache, ReplayCacheFull
 
 #: RFC 7523 §2.2 assertion type for client authentication.
@@ -54,6 +55,12 @@ MAX_ASSERTION_BYTES = 8192
 #: untyped one is NOT RECOMMENDED, so both are accepted, with the generic ``JWT``.
 #: Anything else -- notably ``at+jwt`` and ``dlg+jwt`` -- is refused.
 ACCEPTED_TYP: frozenset[str] = frozenset({"jwt", "client-authentication+jwt"})
+
+#: The answers that say more than "failed". RFC 7521 s4.2.1 and RFC 7523 s3.2
+#: make the *code* ``invalid_client`` whatever is wrong with an assertion; the
+#: description may help. These four describe only what the caller sent, never
+#: what the server knows, so they tell nobody whether a client exists.
+_NOT_A_JWT = "client_assertion is not a well-formed JWT"
 
 _REQUIRED_CLAIMS = ("iss", "sub", "aud", "jti", "exp")
 
@@ -90,23 +97,17 @@ def _unverified(assertion: str) -> tuple[dict[str, Any], dict[str, Any]]:
     the verified payload afterwards.
     """
     try:
-        signature = extract_compact(assertion.encode("ascii"))
+        signature = extract_compact(assertion.encode("ascii"), registry=INBOUND)
     except Exception as exc:  # noqa: BLE001 - any malformation is one error
-        raise InvalidRequest(
-            "client_assertion is not a well-formed JWT", reason_code="assertion_malformed"
-        ) from exc
+        raise InvalidClient("assertion_malformed", _NOT_A_JWT) from exc
 
     try:
         claims = json.loads(signature.payload)
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise InvalidRequest(
-            "client_assertion payload is not JSON", reason_code="assertion_payload_not_json"
-        ) from exc
+        raise InvalidClient("assertion_payload_not_json", _NOT_A_JWT) from exc
 
     if not isinstance(claims, dict):
-        raise InvalidRequest(
-            "client_assertion payload is not a JSON object", reason_code="assertion_payload_shape"
-        )
+        raise InvalidClient("assertion_payload_shape", _NOT_A_JWT)
     return signature.headers(), claims
 
 
@@ -154,6 +155,8 @@ def _check_times(claims: dict[str, Any], settings: Settings, now: datetime) -> d
         if iat > now + skew:
             raise InvalidClient("assertion_issued_in_future")
         # Measured from iat, with no skew allowance: the client chose both values.
+        if exp <= iat:
+            raise InvalidClient("assertion_exp_before_iat")
         if exp - iat > MAX_ASSERTION_LIFETIME:
             raise InvalidClient("assertion_lifetime_too_long")
 
@@ -174,7 +177,7 @@ def _select_key(client: Client, kid: str) -> ECKey | RSAKey:
 
 def _verify(assertion: str, key: ECKey | RSAKey, alg: str) -> dict[str, Any]:
     try:
-        return jwt.decode(assertion, key, algorithms=[alg]).claims
+        return jwt.decode(assertion, key, algorithms=[alg], registry=INBOUND).claims
     except Exception as exc:  # noqa: BLE001 - every failure is one answer
         raise InvalidClient("assertion_signature_invalid") from exc
 
@@ -225,28 +228,28 @@ def _authenticate(
     now: datetime,
 ) -> Client:
     if not client_assertion_type:
-        raise InvalidRequest(
-            "client_assertion_type is required", reason_code="assertion_type_missing"
-        )
+        raise InvalidClient("assertion_type_missing", "client_assertion_type is required")
     if client_assertion_type != CLIENT_ASSERTION_TYPE:
-        raise InvalidRequest(
+        raise InvalidClient(
+            "assertion_type_unsupported",
             f"unsupported client_assertion_type; expected {CLIENT_ASSERTION_TYPE}",
-            reason_code="assertion_type_unsupported",
         )
     if not client_assertion:
-        raise InvalidRequest("client_assertion is required", reason_code="assertion_missing")
+        raise InvalidClient("assertion_missing", "client_assertion is required")
     if len(client_assertion.encode("utf-8", errors="ignore")) > MAX_ASSERTION_BYTES:
-        raise InvalidRequest("client_assertion is too large", reason_code="assertion_too_large")
+        raise InvalidClient("assertion_too_large", "client_assertion is too large")
 
     header, unverified = _unverified(client_assertion)
 
-    typ = header.get("typ")
-    if typ is not None and (not isinstance(typ, str) or typ.lower() not in ACCEPTED_TYP):
+    if "typ" in header and media_type(header["typ"]) not in ACCEPTED_TYP:
         raise InvalidClient("assertion_typ_unexpected")
 
     alg = header.get("alg")
     if alg not in SUPPORTED_SIGNING_ALGS:
         raise InvalidClient("assertion_alg_unsupported")
+
+    if needs_an_extension(header):
+        raise InvalidClient("assertion_crit_unsupported")
 
     kid = header.get("kid")
     if not isinstance(kid, str) or not kid:
@@ -346,6 +349,6 @@ def _authenticate_claimed(
 def _verify_against_dummy(assertion: str, alg: str) -> None:
     """Burn a signature verification so unknown clients are not faster."""
     try:
-        jwt.decode(assertion, _dummy_key(alg), algorithms=[alg])
+        jwt.decode(assertion, _dummy_key(alg), algorithms=[alg], registry=INBOUND)
     except Exception:  # noqa: BLE001, S110 - the result is deliberately discarded
         pass

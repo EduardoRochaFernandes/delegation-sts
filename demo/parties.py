@@ -11,6 +11,7 @@ import hashlib
 import json
 import uuid
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from joserfc import jwt as jose
 from joserfc.jwk import ECKey
@@ -37,14 +38,14 @@ class Party:
         self.key = key or ECKey.generate_key("P-256", auto_kid=True)
         self.dpop_key = dpop_key or ECKey.generate_key("P-256")
 
-    def private_jwk(self) -> dict:
+    def private_jwk(self) -> dict[str, Any]:
         """Both keypairs, for a party that has to be restored in another process.
 
         Only the demos use this, and only for throwaway keys they generated."""
         return {"auth": self.key.as_dict(private=True), "dpop": self.dpop_key.as_dict(private=True)}
 
     @classmethod
-    def restore(cls, client_id: str, stored: dict) -> Party:
+    def restore(cls, client_id: str, stored: dict[str, Any]) -> Party:
         return cls(client_id, ECKey.import_key(stored["auth"]), ECKey.import_key(stored["dpop"]))
 
     def proof(self, method: str, url: str, *, token: str | None = None) -> str:
@@ -73,7 +74,7 @@ class Party:
     def kid(self) -> str:
         return self.key.thumbprint()
 
-    def public_jwk(self) -> dict:
+    def public_jwk(self) -> dict[str, Any]:
         return self.key.as_dict(private=False) | {
             "kid": self.kid,
             "use": "sig",
@@ -111,7 +112,7 @@ class Party:
         ``resource`` every resource this authority may reach from here on; both
         are optional in the protocol, and a careful delegator sets both."""
         now = datetime.now(UTC)
-        grant: dict = {"to": to, "scope": scope, "max_depth": 5}
+        grant: dict[str, Any] = {"to": to, "scope": scope, "max_depth": 5}
         if parent_hash is not None:
             grant["parent_hash"] = parent_hash
         if token is not None:
@@ -133,6 +134,9 @@ class Party:
         )
 
 
-def claims_of(token: str) -> dict:
+def claims_of(token: str) -> dict[str, Any]:
     payload = token.split(".")[1]
-    return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    claims: dict[str, Any] = json.loads(
+        base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
+    )
+    return claims

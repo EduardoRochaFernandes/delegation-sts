@@ -52,6 +52,7 @@ import tempfile
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -147,11 +148,11 @@ def _load_parties(keys_dir: Path) -> dict[str, Party]:
 def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+        return int(sock.getsockname()[1])
 
 
 def _wait_until_up(
-    base: str, process: subprocess.Popen | None = None, seconds: float = 60.0
+    base: str, process: subprocess.Popen[bytes] | None = None, seconds: float = 60.0
 ) -> None:
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
@@ -205,10 +206,14 @@ def build_chain(base: str, parties: dict[str, Party], workdir: Path) -> Path:
     settings = Settings(issuer=base, resource_audiences=(R1, R2, R3))
     agent, frontend, backend = (parties[name] for name in PARTIES)
 
-    def post(path: str, data: dict, headers: dict | None = None) -> httpx.Response:
+    def post(
+        path: str, data: dict[str, Any], headers: dict[str, Any] | None = None
+    ) -> httpx.Response:
         return httpx.post(f"{base}{path}", data=data, headers=headers, timeout=10.0)
 
-    def exchange(actor: Party, subject_token: str, resource: str, proof: str | None):
+    def exchange(
+        actor: Party, subject_token: str, resource: str, proof: str | None
+    ) -> httpx.Response:
         body = actor.auth(settings) | {
             "grant_type": TOKEN_EXCHANGE_GRANT,
             "subject_token": subject_token,

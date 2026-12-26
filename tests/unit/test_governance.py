@@ -577,6 +577,7 @@ def test_the_report_escapes_what_it_prints_even_if_the_loader_is_bypassed() -> N
                 "may_request_audiences": "any",
                 "may_target_audiences": "any",
                 "may_introspect": "its own tokens only",
+                "dpop": "optional",
                 "keys": ["k"],
             }
         ],

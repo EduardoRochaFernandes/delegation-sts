@@ -51,7 +51,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -63,7 +62,9 @@ from .clientauth import names_only_this_issuer
 from .clients import Client, ClientRegistry
 from .config import SUPPORTED_SIGNING_ALGS, Settings
 from .errors import OAuthError, TemporarilyUnavailable
+from .jose import INBOUND, media_type, needs_an_extension
 from .replay import MAX_JTI_LENGTH, JtiCache, ReplayCacheFull
+from .scopes import split_scope
 
 #: ``typ`` required in a delegation assertion's header. Distinct from ``at+jwt``
 #: (access token) and from a client assertion, so the three can never be
@@ -75,6 +76,14 @@ DELEGATION_TYP = "dlg+jwt"  # noqa: S105
 MAX_DELEGATION_LIFETIME = timedelta(seconds=300)
 
 MAX_ASSERTION_BYTES = 8192
+
+#: Every member ``dlg`` may have. Another one is something the delegator signed
+#: and this server would not enforce: a misspelt ``resources``, or a limit from a
+#: later version of this format. Accepting it would issue a token with more
+#: authority than was delegated, and say nothing.
+GRANT_MEMBERS: frozenset[str] = frozenset(
+    {"to", "scope", "max_depth", "parent_hash", "token_jti", "resource"}
+)
 
 #: Separator used when hashing. ``|`` cannot occur in base64url, so the two
 #: halves of the input can never be confused for one another.
@@ -141,79 +150,9 @@ class DelegationAssertion:
         return assertion_digest(self.raw)
 
 
-class AssertionStore:
-    """Verified assertions, keyed by the chain hash they produced.
-
-    What evidence bundles are built from. The server adds to it when a hop is
-    accepted, takes an entry back out if the token could not then be issued, and
-    otherwise discards only as described below.
-
-    Retention follows the token store: an assertion is kept at least until the
-    token it authorised has expired, and is only discarded after that when the
-    store is full. Evidence is therefore never dropped early to make room, and
-    a long-running server does not fill up and refuse every exchange.
-    """
-
-    def __init__(self, max_entries: int = 50_000) -> None:
-        if max_entries < 1:
-            raise ValueError("max_entries must be at least 1")
-        self._max = max_entries
-        self._lock = threading.Lock()
-        self._by_chain_hash: dict[str, DelegationAssertion] = {}
-        self._retain_until: dict[str, datetime] = {}
-
-    def __len__(self) -> int:
-        with self._lock:
-            return len(self._by_chain_hash)
-
-    def record(
-        self,
-        chain_hash: str,
-        assertion: DelegationAssertion,
-        *,
-        retain_until: datetime | None = None,
-        now: datetime | None = None,
-    ) -> bool:
-        """Keep an assertion. ``retain_until`` is when its token expires; without
-        one the assertion is never discarded. Returns whether it was new."""
-        with self._lock:
-            existing = self._by_chain_hash.get(chain_hash)
-            if existing is not None and existing.raw != assertion.raw:
-                # Two different assertions producing one chain hash would be a
-                # SHA-256 collision; refuse rather than silently overwrite evidence.
-                raise ReplayCacheFull(f"chain hash collision for {chain_hash!r}")
-            if existing is None:
-                self._make_room_locked(now or datetime.now(UTC))
-            self._by_chain_hash[chain_hash] = assertion
-            if retain_until is not None:
-                self._retain_until[chain_hash] = retain_until
-            return existing is None
-
-    def discard(self, chain_hash: str) -> None:
-        """Remove an assertion recorded for an exchange that then issued nothing,
-        so the store holds evidence of hops that happened and not of attempts."""
-        with self._lock:
-            self._by_chain_hash.pop(chain_hash, None)
-            self._retain_until.pop(chain_hash, None)
-
-    def _make_room_locked(self, moment: datetime) -> None:
-        if len(self._by_chain_hash) < self._max:
-            return
-        expired = sorted((until, h) for h, until in self._retain_until.items() if until <= moment)
-        if not expired:
-            raise ReplayCacheFull("assertion store is full")
-        # The oldest one only: evidence is kept as long as there is room.
-        del self._by_chain_hash[expired[0][1]]
-        del self._retain_until[expired[0][1]]
-
-    def get(self, chain_hash: str) -> DelegationAssertion | None:
-        with self._lock:
-            return self._by_chain_hash.get(chain_hash)
-
-
 def _unverified_header_and_claims(assertion: str) -> tuple[dict[str, Any], dict[str, Any]]:
     try:
-        signature = extract_compact(assertion.encode("ascii"))
+        signature = extract_compact(assertion.encode("ascii"), registry=INBOUND)
         claims = json.loads(signature.payload)
     except Exception as exc:  # noqa: BLE001
         raise InvalidDelegation("delegation_malformed") from exc
@@ -263,14 +202,16 @@ def verify_delegation_assertion(
 
     header, unverified = _unverified_header_and_claims(assertion)
 
-    typ = header.get("typ")
-    if not isinstance(typ, str) or typ.lower() != DELEGATION_TYP:
+    if media_type(header.get("typ")) != DELEGATION_TYP:
         # Stops an access token or a client assertion being presented here.
         raise InvalidDelegation("delegation_typ_unexpected")
 
     alg = header.get("alg")
     if alg not in SUPPORTED_SIGNING_ALGS:
         raise InvalidDelegation("delegation_alg_unsupported")
+
+    if needs_an_extension(header):
+        raise InvalidDelegation("delegation_crit_unsupported")
 
     kid = header.get("kid")
     if not isinstance(kid, str) or not kid:
@@ -293,7 +234,7 @@ def verify_delegation_assertion(
         raise InvalidDelegation("delegation_kid_unknown")
 
     try:
-        verified = jwt.decode(assertion, key, algorithms=[alg]).claims
+        verified = jwt.decode(assertion, key, algorithms=[alg], registry=INBOUND).claims
     except Exception as exc:  # noqa: BLE001
         raise InvalidDelegation("delegation_signature_invalid") from exc
 
@@ -312,13 +253,17 @@ def verify_delegation_assertion(
     grant = verified.get("dlg")
     if not isinstance(grant, dict):
         raise InvalidDelegation("delegation_grant_shape")
+    if set(grant) - GRANT_MEMBERS:
+        raise InvalidDelegation("delegation_member_unknown")
     if grant.get("to") != expected_delegatee:
         raise InvalidDelegation("delegation_wrong_delegatee")
 
     raw_scope = grant.get("scope")
     if not isinstance(raw_scope, str):
         raise InvalidDelegation("delegation_scope_shape")
-    scope = frozenset(raw_scope.split())
+    scope = split_scope(raw_scope)
+    if scope is None:
+        raise InvalidDelegation("delegation_scope_shape")
 
     max_depth = grant.get("max_depth")
     if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 1:
@@ -337,7 +282,8 @@ def verify_delegation_assertion(
     # subject shares, so the assertion could be spent on any of them. Naming the
     # token closes that, and the delegator is the one who knows which it meant.
     token_jti = grant.get("token_jti")
-    if token_jti is not None:
+    if "token_jti" in grant:
+        # `null` is not the same as leaving it out: somebody meant to name one.
         if not isinstance(token_jti, str) or not token_jti:
             raise InvalidDelegation("delegation_token_jti_shape")
         if token_jti != expected_token_jti:
@@ -349,8 +295,8 @@ def verify_delegation_assertion(
     # resources the delegatee may aim the new token at. Without it that was
     # limited only by the registry, which the delegator does not write.
     resources: frozenset[str] | None = None
-    raw_resource = grant.get("resource")
-    if raw_resource is not None:
+    if "resource" in grant:
+        raw_resource = grant["resource"]
         named = [raw_resource] if isinstance(raw_resource, str) else raw_resource
         if (
             not isinstance(named, list)
@@ -375,6 +321,10 @@ def verify_delegation_assertion(
     if "nbf" in verified and _numeric(verified, "nbf") > now + skew:
         # Optional, but when the delegator sets it, it is part of what they signed.
         raise InvalidDelegation("delegation_not_yet_valid")
+    if expires_at <= issued_at:
+        # Within the clock tolerance an assertion could end before it began. The
+        # offline verifier has no "now" to be tolerant about, and refuses it.
+        raise InvalidDelegation("delegation_exp_before_iat")
     if expires_at - issued_at > MAX_DELEGATION_LIFETIME:
         raise InvalidDelegation("delegation_lifetime_too_long")
 
@@ -414,6 +364,10 @@ def consume_delegation_assertion(
             assertion.jti,
             assertion.expires_at + skew,
             now=now,
+            # Unique among the delegator's assertions, and counted against the
+            # client that authenticated and presented it: one allowance per
+            # client, however it is spent (as for a DPoP proof).
+            charge_to=assertion.delegatee,
         )
     except ReplayCacheFull as exc:
         raise TemporarilyUnavailable("delegation_replay_cache_full") from exc

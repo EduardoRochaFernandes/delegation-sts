@@ -122,7 +122,7 @@ def test_issuance_requires_authentication(client: TestClient) -> None:
     response = client.post("/token", data={"grant_type": "client_credentials"})
 
     assert response.status_code == 400
-    assert response.json()["error"] == "invalid_request"
+    assert response.json()["error"] == "invalid_client"
     assert "access_token" not in response.text
 
 
@@ -169,7 +169,7 @@ def test_introspecting_an_unknown_token_reports_inactive(
 def test_introspection_requires_authentication(client: TestClient) -> None:
     response = client.post("/introspect", data={"token": "x"})
     assert response.status_code == 400
-    assert response.json()["error"] == "invalid_request"
+    assert response.json()["error"] == "invalid_client"
 
 
 def test_introspection_responses_are_never_cached(
@@ -250,7 +250,7 @@ def test_the_supported_token_type_hint_is_accepted(
 def test_revocation_requires_authentication(client: TestClient) -> None:
     response = client.post("/revoke", data={"token": "x"})
     assert response.status_code == 400
-    assert response.json()["error"] == "invalid_request"
+    assert response.json()["error"] == "invalid_client"
 
 
 def test_healthz_counts_live_tokens(

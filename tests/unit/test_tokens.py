@@ -75,17 +75,6 @@ def test_revoking_an_unknown_token_reports_no_change() -> None:
     assert TokenStore().revoke("nope") is False
 
 
-def test_purge_drops_expired_records_and_frees_quota() -> None:
-    store = TokenStore(max_tokens=10, max_tokens_per_client=2)
-    store.record(_token("a", expires_in=30))
-    store.record(_token("b", expires_in=30))
-
-    assert store.count_for("c1") == 2
-    assert store.purge(_at(31)) == 2
-    assert store.count_for("c1") == 0
-    assert len(store) == 0
-
-
 def test_a_client_is_limited_to_its_own_token_quota() -> None:
     store = TokenStore(max_tokens=100, max_tokens_per_client=2)
     store.record(_token("a"))

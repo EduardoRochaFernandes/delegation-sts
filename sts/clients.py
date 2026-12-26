@@ -17,10 +17,12 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from joserfc.jwk import KeySet
+from joserfc.jwk import ECKey, KeySet, OctKey, OKPKey, RSAKey
 
 from .config import SUPPORTED_SIGNING_ALGS
+from .jose import UnusableKey, read_public_key
 from .keystore import PRIVATE_JWK_MEMBERS
+from .scopes import is_scope_token
 
 #: JWK members that date a key (OpenID Federation 1.0 s8.7.2). See ``_build_key_set``.
 KEY_VALIDITY_MEMBERS: frozenset[str] = frozenset({"iat", "nbf", "exp", "revoked"})
@@ -137,10 +139,23 @@ class Client:
             raise ClientRegistryError(f"{self.client_id}: at least one public key is required")
 
 
+#: Longest ``kid`` a registered key may have. It is repeated in the header of
+#: every assertion signed with the key.
+MAX_KID_LENGTH = 256
+
+
 def _build_key_set(client_id: str, raw_keys: Any) -> KeySet:
+    """The client's keys, or a reason why the registry cannot be loaded.
+
+    A key this server could not verify anything with is refused here. Loaded, it
+    reads as a working client that is not one, and the first sign is a refused
+    request with a reason that names a signature.
+    """
     if not isinstance(raw_keys, list) or not raw_keys:
         raise ClientRegistryError(f"{client_id}: 'jwks' must be a non-empty list of JWKs")
 
+    keys: list[OctKey | RSAKey | ECKey | OKPKey] = []  # the type the library asks for
+    kids: set[str] = set()
     for jwk in raw_keys:
         if not isinstance(jwk, Mapping):
             raise ClientRegistryError(f"{client_id}: each JWK must be an object")
@@ -150,27 +165,26 @@ def _build_key_set(client_id: str, raw_keys: Any) -> KeySet:
                 f"{client_id}: registry contains PRIVATE key material {sorted(leaked)}. "
                 "A client registry must hold public keys only; the client keeps its private key."
             )
-        if not jwk.get("kid"):
+        kid = jwk.get("kid")
+        if not kid:
             raise ClientRegistryError(f"{client_id}: each JWK must carry a 'kid'")
-        # Only what the server can verify with: ES256 means P-256, RS256 means
-        # RSA. Another curve or key type would load and then never match an
-        # accepted algorithm, which reads as a working client that is not one.
-        kty = jwk.get("kty")
-        if kty == "EC":
-            if jwk.get("crv") != "P-256":
-                raise ClientRegistryError(
-                    f"{client_id}: EC key {jwk['kid']!r} uses curve {jwk.get('crv')!r}; "
-                    "only P-256 (ES256) is supported"
-                )
-        elif kty != "RSA":
+        if not isinstance(kid, str) or len(kid) > MAX_KID_LENGTH:
             raise ClientRegistryError(
-                f"{client_id}: key {jwk['kid']!r} has type {kty!r}; only EC P-256 and RSA "
-                "keys are supported"
+                f"{client_id}: a 'kid' must be a string of at most {MAX_KID_LENGTH} characters"
             )
+        if kid in kids:
+            raise ClientRegistryError(f"{client_id}: duplicate 'kid' within the same client")
+        kids.add(kid)
         if jwk.get("use", "sig") != "sig":
             raise ClientRegistryError(
-                f"{client_id}: key {jwk['kid']!r} is marked use={jwk.get('use')!r}; a client "
+                f"{client_id}: key {kid!r} is marked use={jwk.get('use')!r}; a client "
                 "key here is a signature key"
+            )
+        operations = jwk.get("key_ops", ["verify"])
+        if not isinstance(operations, list) or "verify" not in operations:
+            raise ClientRegistryError(
+                f"{client_id}: key {kid!r} has key_ops {operations!r}, which does not include "
+                "'verify'; the server has no other use for a client's public key"
             )
         # A validity period on a key is honoured by the offline verifier, for an
         # auditor's key history. This server does not enforce one: a key listed
@@ -179,7 +193,7 @@ def _build_key_set(client_id: str, raw_keys: Any) -> KeySet:
         timed = KEY_VALIDITY_MEMBERS & set(jwk)
         if timed:
             raise ClientRegistryError(
-                f"{client_id}: key {jwk['kid']!r} carries {sorted(timed)}. This server does not "
+                f"{client_id}: key {kid!r} carries {sorted(timed)}. This server does not "
                 "enforce a key's validity period; a registered key is accepted until it is "
                 "removed. Remove a retired key from the registry, and keep its dates in the "
                 "auditor's key file instead."
@@ -190,39 +204,11 @@ def _build_key_set(client_id: str, raw_keys: Any) -> KeySet:
                 f"{client_id}: JWK alg {alg!r} is not supported; "
                 f"expected one of {SUPPORTED_SIGNING_ALGS}"
             )
-
-    kids = [jwk["kid"] for jwk in raw_keys]
-    if len(kids) != len(set(kids)):
-        raise ClientRegistryError(f"{client_id}: duplicate 'kid' within the same client")
-
-    try:
-        key_set = KeySet.import_key_set({"keys": list(raw_keys)})
-    except Exception as exc:  # noqa: BLE001 - surfaced as a config error
-        raise ClientRegistryError(f"{client_id}: could not import JWKS: {exc}") from exc
-
-    for key in key_set.keys:
-        if key.is_private:
-            raise ClientRegistryError(f"{client_id}: imported key is private")
-        if key.key_type == "RSA":
-            bits = key.as_dict().get("n", "")
-            modulus_bits = len(_b64url_decode(bits)) * 8
-            if modulus_bits < MIN_RSA_BITS:
-                raise ClientRegistryError(
-                    f"{client_id}: RSA key {key.kid!r} is {modulus_bits} bits; "
-                    f"at least {MIN_RSA_BITS} are required"
-                )
-    return key_set
-
-
-def _b64url_decode(value: str) -> bytes:
-    import base64
-
-    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
-
-
-#: RFC 6749 §3.3 scope-token syntax, enforced at load so a registry cannot define
-#: a "scope" that re-splits into two when it reaches a token.
-_FORBIDDEN_SCOPE_CHARS = frozenset('"\\')
+        try:
+            keys.append(read_public_key(jwk, alg=alg))
+        except UnusableKey as exc:
+            raise ClientRegistryError(f"{client_id}: key {kid!r} is not usable: {exc}") from exc
+    return KeySet(keys)
 
 
 def _strict_bool(client_id: str, entry: Mapping[str, Any], field: str, default: bool) -> bool:
@@ -252,12 +238,12 @@ def _build_scopes(client_id: str, raw: Any) -> frozenset[str]:
     for scope in raw:
         if not isinstance(scope, str) or not scope:
             raise ClientRegistryError(f"{client_id}: each scope must be a non-empty string")
-        if any(c.isspace() for c in scope):
+        if " " in scope:
             raise ClientRegistryError(
                 f"{client_id}: scope {scope!r} contains whitespace; scopes are "
                 "space-delimited, so this would become two scopes in a token"
             )
-        if _FORBIDDEN_SCOPE_CHARS & set(scope) or not scope.isprintable():
+        if not is_scope_token(scope):
             raise ClientRegistryError(
                 f"{client_id}: scope {scope!r} uses characters RFC 6749 s3.3 does not allow"
             )
@@ -403,9 +389,6 @@ _KNOWN_FIELDS = frozenset(
 
 #: What ``require_client_governance`` asks every client to carry.
 GOVERNANCE_FIELDS = ("owner", "purpose", "approved_by")
-
-#: Smallest RSA modulus accepted for a client key.
-MIN_RSA_BITS = 2048
 
 
 def _strict_depth(client_id: str, entry: Mapping[str, Any]) -> int:
@@ -555,10 +538,15 @@ class ClientRegistry:
             raise ClientRegistryError(f"client registry not found: {p}")
         try:
             data = json.loads(p.read_text(encoding="utf-8-sig"), object_pairs_hook=_no_duplicates)
+        except ClientRegistryError as exc:
+            raise ClientRegistryError(f"{p}: {exc}") from exc
         except json.JSONDecodeError as exc:
             raise ClientRegistryError(f"{p}: invalid JSON: {exc}") from exc
         except UnicodeDecodeError as exc:
-            raise ClientRegistryError(f"{p}: not UTF-8 text: {exc}") from exc
+            raise ClientRegistryError(
+                f"{p}: not UTF-8 text. A file written with `>` in Windows PowerShell is UTF-16; "
+                "write it with `| Out-File -Encoding utf8` instead"
+            ) from exc
         except RecursionError as exc:
             raise ClientRegistryError(f"{p}: nested too deeply to be a registry") from exc
         if not isinstance(data, Mapping):
