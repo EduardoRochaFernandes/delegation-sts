@@ -11,7 +11,7 @@ Nothing advances on red.
 .\check.ps1
 ```
 
-Runs, in order: format check → lint → unit tests → negative tests → interop and
+Runs, in order: format check → lint → types (`mypy --strict`) → unit tests → negative tests → interop and
 differential → the whole suite again. The differential tests need a running
 Keycloak and are skipped without one ([keycloak-comparison.md](keycloak-comparison.md));
 CI starts one and runs them on every push. Run it **before** starting a change and
@@ -57,6 +57,9 @@ before the next increment starts.
 | Phase 5 — evidence export, comparison, hardening | 2026-12-23 | Found by the work itself: the project could not be installed from a clean clone, four verifier defects surfaced by property-based tests, and a public claim about a Keycloak issue that the issue did not support. [Review 0006](reviews/0006-phase-5.md) |
 | A cold read of the published repository | 2026-12-23 | The central claim held; revocation did not reach the exchange endpoint, any client could erase others' evidence, the verifier failed genuine evidence and crashed on some input, the audit log was never written, and the hands-on commands did not work. All fixed. [Review 0006, addendum](reviews/0006-phase-5.md) |
 | A second cold read, after those fixes | 2026-12-23 | The server-side claim held again. The verifier passed a bundle with no signature in it and a chain over a subject who never signed; a 503 still spent the delegator's assertion; an RFC was claimed and half implemented. All fixed. [Review 0006, second addendum](reviews/0006-phase-5.md) |
+| After publication — token-bound evidence, governance | 2026-12-23/24 | Three of eight weaknesses in a written assessment fixed, then two defects and the gaps within reach from a hands-on evaluation. [Review 0007](reviews/0007-after-publication.md) |
+| Phase 6 — sender-constrained tokens | 2026-12-24 | A 512-bit key accepted as a proof key, one key with many thumbprints, a reference check that let any proof in. All fixed. [Review 0008](reviews/0008-phase-6.md) |
+| An outside audit of 0.8.0 | 2026-12-26 | 50 findings. No forged chain passed; genuine ones could be unverifiable or be erased by others. [Review 0009](reviews/0009-outside-audit.md) |
 
 **Every review ended with defects that had to be fixed before the next phase.**
 That is the process working, not failing. In each case the fix was re-verified
@@ -67,7 +70,8 @@ working.
 Review claims are reproduced before being acted on. Across the reviews
 every claim checked this way was real, but the habit is still worth keeping:
 a reviewer's confidence is not evidence, and fixing a non-defect adds risk for
-nothing.
+nothing. What a review recommends is a separate question from what it found:
+review 0009 lists the recommendations that were not followed, and why.
 
 ## Mutation testing
 
@@ -94,18 +98,23 @@ rule, build the fixture so that *only* that rule can make it pass.
 
 ### What the harness can and cannot tell you
 
-`tools/mutate.py` reports four outcomes per protection. At the end of Phase 5:
+`tools/mutate.py` reports these outcomes per protection. At the end of Phase 5:
 78 mutations, 70 killed, 8 equivalent, none surviving. After the fixes in
 [review 0007](reviews/0007-after-publication.md): 115, then 156 with a fifth
 target for the registry's rules; 146 killed, 10 equivalent, none surviving.
-After Phase 6, with a sixth target for DPoP: 219.
+After Phase 6, with a sixth target for DPoP: 219. After
+[review 0009](reviews/0009-outside-audit.md), with four more for keys, client
+authentication, the token store and the HTTP surface: 334.
 
 - **killed** — a test fails when the check is removed, and the harness names it.
   The protection is tested.
 - **equivalent** — removing the check alone cannot change any outcome, because
   another check covers it. Every one is labelled with the reason, and each
-  demonstrated rather than assumed. A wrongly labelled equivalent is an untested
-  protection hiding behind a comment.
+  demonstrated rather than assumed. Two mutations that are equivalent in what
+  they accept can still differ in the reason they log.
+- **wrongly labelled** — a mutation labelled equivalent was killed. The label is
+  wrong, and would have hidden the day the test stopped noticing. Reported as a
+  failure since review 0009, which found three.
 - **SURVIVED** — every test still passed. The protection has no test.
 - **BROKEN RUN** — pytest did not reach a verdict (it could not collect the
   tests, or was interrupted). Reported separately and never counted as killed.
@@ -133,8 +142,9 @@ the suite ran.
 Two rules follow, and they cost nothing:
 
 1. Mutation runs work on a **copy of the repository**, never the shared working
-   tree. `tools/mutate.py` copies the project to a temporary directory and
-   mutates only that.
+   tree. `tools/mutate.py` copies the project to a temporary directory, once
+   for each mutation it tries at the same time (`--jobs`), and mutates only
+   those.
 2. A run is judged by pytest's exit status, after checking that the unmutated
    copy passes.
 
@@ -158,8 +168,10 @@ from it.
 
 Almost every test drives the application in-process through `TestClient`. That
 does not prove that `sts.app:app`, the application `uvicorn` is pointed at, boots
-under a real ASGI server from environment variables alone. One test does:
+under a real ASGI server from environment variables alone. A few do:
 `tests/interop/test_live_demo.py` starts `uvicorn` as a separate process,
-configured only through the environment, and runs the whole chain over a socket.
+configured only through the environment, and runs the whole chain over a socket;
+`test_audit_log.py` and `test_startup.py` start it to see what it logs and how
+it refuses.
 CI also builds the container image and runs the same demo with
 `docker compose`, which is the only place the image is exercised.

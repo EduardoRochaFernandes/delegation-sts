@@ -36,7 +36,7 @@ can read, and `python -m sts.review` prints it.
 | Where may it take delegated authority? | `may_target_audiences`, and every earlier delegator's `dlg.resource` | Both, on every exchange, to the end of the chain | — |
 | How deep in a chain may it stand? | `max_delegation_depth` | On every exchange, and by the offline verifier | — |
 | Whose tokens may it look up? | `may_introspect_audiences` | Introspection and evidence export | — |
-| Which keys speak for it? | `jwks` | One client per key; only signature keys; RSA ≥ 2048 bits | Who holds the private half |
+| Which keys speak for it? | `jwks` | One client per key, however the key is written; only signature keys; RSA of 2048 to 4096 bits | Who holds the private half |
 
 The last column is the honest part. A registry entry is a record. It becomes a
 control when somebody is accountable for its being true.
@@ -91,7 +91,7 @@ because whoever can write it can give any client anything.
 | Holding an identity's private key | The client | The server, which sees public keys only and refuses a registry containing private ones |
 | Authorising a delegation | The delegator, by signature | The delegatee, who cannot sign for itself: who must sign is decided by the chain |
 | Issuing tokens | The token service | The delegators: the service cannot invent a hop nobody signed |
-| Checking a chain afterwards | The auditor, with keys they obtained themselves | The token service: the verifier trusts no key the bundle or the server supplies |
+| Checking a chain afterwards | The auditor, with keys they obtained themselves | The token service: the verifier trusts no key the bundle supplies, and the service's own keys only to say what the service signed |
 | Looking a token up | Its holder, or the resource server it is addressed to (who thereby also sees the chain behind it) | Revoking it, which only the holder can do |
 
 The fourth and fifth rows are the reason the project exists. The token service
@@ -112,7 +112,7 @@ Three things can be shown after the fact, each to a different standard.
 |---|---|---|---|
 | A delegation assertion | That this delegator authorised this delegatee, for this subject, scope and depth — and, if it said so, this token and destination | The delegator | Only if exported |
 | An access token | That the service issued a token for exactly this chain, to this client, for this audience and scope | The service | The client and the resource server hold it |
-| The audit log | Every token issued and every request refused, with the reason | Nobody | It is ordinary process output; where it goes is the operator's choice |
+| The audit log | Every token issued, looked up or revoked, and every request an endpoint refused, with the reason | Nobody | It is ordinary process output; where it goes is the operator's choice |
 
 The first two are evidence a third party can verify without trusting the
 operator. The third is not: it is not signed, not chained and not shipped

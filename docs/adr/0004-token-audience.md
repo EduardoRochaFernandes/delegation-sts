@@ -54,7 +54,9 @@ visible failure rather than a quiet wrong answer.
   multiple `resource` parameters; neither is supported. A client needing tokens
   for two services requests two tokens, which is the narrower and safer shape
   anyway — but it *is* a reduction in function, not just a simplification.
-- There is no check that a client is *entitled* to a given audience. Any
+- *(Closed by [ADR 0013](0013-who-answers-for-a-client.md), which adds
+  `may_request_audiences`; it is opt-in, so what follows still describes the
+  default.)* There is no check that a client is *entitled* to a given audience. Any
   authenticated client may request any configured resource. Per-client audience
   entitlement belongs with the scope model and is not implemented; until it is,
   `resource_audiences` is a server-wide list, not an authorization boundary.

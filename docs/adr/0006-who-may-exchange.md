@@ -47,8 +47,9 @@ the flow that matters.
 - `serves_audiences` is **trusted registry input**. A registry that lists every
   audience against every client restores the confused deputy. The server cannot
   detect that mistake.
-- There is still **no per-client restriction on which audience a client may
-  request** when issuing. Any authenticated client may ask for a token aimed at
+- *(Closed by [ADR 0013](0013-who-answers-for-a-client.md) for a deployment that
+  uses it; what follows is the default.)* There is still **no per-client
+  restriction on which audience a client may request** when issuing. Any authenticated client may ask for a token aimed at
   any configured resource. Rule 2 governs *acting on* a token, not *minting* one.
   This asymmetry is real and is recorded in the threat model.
 - The cycle rule is per-chain, not global: a client can still appear in two
@@ -66,9 +67,9 @@ the flow that matters.
   depth check each fail tests. Each rule is tested in isolation, after an earlier
   version where the cycle and depth tests masked one another.
 - `serves_audiences` decides who may **act on** a token addressed to a resource.
-  It does not decide who may **obtain** one: any registered client can still
-  request a root token for any configured resource (the "no per-client audience
-  entitlement" gap in the threat model). So `aud` bounds onward delegation, not
+  It does not decide who may **obtain** one: that is `may_request_audiences`
+  ([ADR 0013](0013-who-answers-for-a-client.md)), and a client without that list
+  can still request a root token for any configured resource. So `aud` bounds onward delegation, not
   first issuance.
 - Rule 1 means a client may exchange its **own** root token, and then it is also
   the party that has to sign for the hop: `sub` and `act` name the same client.

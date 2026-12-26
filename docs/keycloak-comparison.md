@@ -65,8 +65,14 @@ The refusal is what matters and it is the same. The codes differ.
 
 - Keycloak is a complete identity provider. This comparison covers token
   exchange and nothing else; it is not a claim that this server replaces it.
-- Keycloak's delegation feature is a preview and is changing. Multi-hop
-  delegation may arrive, and if it does the last three rows change.
+- Keycloak's delegation feature is a preview and is changing. In the issue
+  below, a member of the Keycloak project wrote in August 2026, about 26.8.0,
+  that multi-agent chains are "feasible now" and that "act claim chaining is
+  already supported". That is not what the tests here observe on 26.8.4: the
+  second exchange is refused, as recorded above, with the features and the
+  client configuration given on this page. Either a configuration exists that
+  these tests do not use, or the statement is about something else; if chains do
+  work, the last three rows change.
 - The comparison used shared-secret client authentication on the Keycloak side
   because it is the simplest to configure. Keycloak also supports
   `private_key_jwt`; that was not exercised here.
@@ -84,7 +90,7 @@ replied to it when this was written.
 
 The differential tests are skipped unless they are told where a Keycloak is.
 
-**With Docker** — this is what CI does on every push:
+**With Docker** — as CI does on every push, with the image pinned by digest there:
 
 ```bash
 docker run -d --name keycloak -p 127.0.0.1:8089:8080 \

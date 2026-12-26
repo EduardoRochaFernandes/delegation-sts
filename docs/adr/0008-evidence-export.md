@@ -48,16 +48,18 @@ by the server having thrown it away:
 
 - `/healthz` no longer purges the token store. It is unauthenticated, and a
   health probe that discards records is a way for anyone to erase evidence.
-- Both stores keep expired records until space is needed, and then give up
-  only the oldest. A client that fills its own quota displaces only its own
-  expired records; the first version of this purged everybody's, so any client
-  could erase the evidence for every other client's chains.
+- Expired records are kept until space is needed, and then only the
+  longest-expired go. The first version purged everybody's, so any client could
+  erase the evidence for every other client's chains. The second still let
+  whoever started a chain erase its beginning, and kept the assertions in a
+  store with no quota at all; [ADR 0015](0015-evidence-is-part-of-the-token.md)
+  replaced both.
 
 ## Honest limitations
 
 - **There is no auditor role.** Someone auditing a chain needs the cooperation
   of the token's holder, or a client with `may_introspect`, which is a broad
-  permission. A narrower, read-only audit credential would be better and is not
+  permission, or `may_introspect_audiences` for one resource. A narrower, read-only audit credential would be better and is not
   implemented.
 - **Evidence does not survive a restart.** Every store is in process memory. The
   endpoint makes export possible while the process lives; it does not make the

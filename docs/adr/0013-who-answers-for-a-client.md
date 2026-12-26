@@ -147,7 +147,7 @@ With `--fail-on-findings` it is a gate for the pipeline that changes the file.
 
 ## Consequences
 
-- `sts/clients.py` carries the fields and the three questions the server asks
+- `sts/clients.py` carries the fields and the four questions the server asks
   of a client: `usable_at`, `may_request`, `may_target`, `may_read`.
 - `sts/review.py` is the review.
 - `clients.example.json` and both demos' registries are written the way the

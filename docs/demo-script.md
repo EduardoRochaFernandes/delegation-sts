@@ -40,8 +40,9 @@ yes, as a preview feature, and well. It stops after one hop: a delegated token
 cannot be exchanged again. `tests/differential/` shows that against a real
 Keycloak 26.8.4. Service-to-service chains are the case this project covers.
 
-**"What would you do next?"** — Make it survive a restart. Keys, tokens and evidence are all in memory.
-Without that a stolen token is still usable, however well its history verifies.
+**"What would you do next?"** — Make it survive a restart. Keys, tokens and evidence are all in memory,
+so evidence nobody exported in time is gone, however well it would have
+verified.
 
 **"How do you know the tests test anything?"** — `tools/mutate.py` removes each
 security check in turn and confirms a test fails. It found, more than once,

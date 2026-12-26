@@ -34,7 +34,7 @@ key with neither member is valid at any time, as before.
 ]}}
 ```
 
-Three smaller rules follow from having dates in the file:
+Some smaller rules follow from having dates in the file:
 
 - A value that is present and is not a usable time **fails** the hop, `null`
   included. A limit that is quietly ignored is worse than no limit.

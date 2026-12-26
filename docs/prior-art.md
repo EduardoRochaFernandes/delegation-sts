@@ -18,11 +18,14 @@ it on. The scheme guarantees that authority only ever shrinks. What it does not
 say is *who* the next holder is: anyone who receives the token can attenuate it
 further, and the credential carries no statement of the form "A authorised B".
 
-This project needs the second statement. The auditor's question — raised in a
-comment on Keycloak issue [#50690](https://github.com/keycloak/keycloak/issues/50690),
-which itself asks for documented delegation examples — is not "could this
+This project needs the second statement. The question is not "could this
 authority have grown"; attenuation already answers that. It is "**who authorised
-whom**, and can you show me". That requires each hop to name its
+whom**, and can you show me". (A comment on Keycloak issue
+[#50690](https://github.com/keycloak/keycloak/issues/50690) asks what an auditor
+can establish afterwards, and starts one step further on: it takes `sub` and
+`act` as the record of who authorised whom, and asks whether the action stayed
+within it. For one hop, with a user's consent at the start, that is reasonable.
+For a chain, the earlier entries of `act` are the token service's word.) That requires each hop to name its
 delegatee and be signed by the delegating party, which is a different mechanism
 from caveat attenuation.
 

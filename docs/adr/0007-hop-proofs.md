@@ -8,7 +8,10 @@ RFC 8693 §4.1 records *who acted* in the nested `act` claim, but says nothing
 about proving that hop N-1 authorised hop N. A resource server, and an auditor
 afterwards, must take the token service's word for the whole chain. A comment
 on Keycloak issue #50690 asks exactly this question — what an auditor can
-establish afterwards — and had no reply when this was written.
+establish afterwards from the records a delegated flow leaves — and had no reply
+when this was written. It takes `sub` and `act` as showing who authorised what;
+the narrower point here is that for a chain they show only what the token
+service says about it.
 
 Phases 1–3 built a chain that is bounded, cycle-free, scope-narrowing and
 revocable — and still entirely unproven. This ADR is the contribution.
@@ -89,7 +92,9 @@ These matter more than the mechanism.
   token to a key the presenter proves possession of; this was R9 of the gap
   analysis and the largest unaddressed requirement. [ADR 0014](0014-sender-constrained-tokens.md)
   adds DPoP (RFC 9449) as an option. mTLS (RFC 8705) is still not implemented.
-- **A first-hop assertion is not bound to a specific token.** It names a
+- *(Closed by [ADR 0012](0012-assertion-names-token-and-destination.md) when the
+  delegator uses `dlg.token_jti`, which a deployment can require.)*
+  **A first-hop assertion is not bound to a specific token.** It names a
   delegator, a delegatee and a subject, so within its 300-second life it can be
   spent on any token that delegator holds for that subject. Binding it to a token
   digest would close this and is not implemented.
@@ -105,9 +110,9 @@ These matter more than the mechanism.
   describes, and a bundle can be written by hand around one genuine assertion.
   [ADR 0010](0010-token-bound-evidence.md) closes this for an auditor who also
   has the newest access token and the service's keys: the token is signed by the
-  service and carries the chain hash. Binding each assertion to the particular
-  token it authorised is still not implemented.
-- **The delegator does not name a target.** `dlg` bounds scope and depth; where
+  service and carries the chain hash.
+- *(Closed by [ADR 0012](0012-assertion-names-token-and-destination.md) when the
+  delegator uses `dlg.resource`.)* **The delegator does not name a target.** `dlg` bounds scope and depth; where
   the delegatee takes the authority is limited only by the registry's
   `may_target_audiences`, which is off by default.
 

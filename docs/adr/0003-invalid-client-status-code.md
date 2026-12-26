@@ -24,11 +24,21 @@ The two honest options were:
 
 Option 1 says something true with no invented ceremony. Option 2 satisfies the letter of RFC 9110 by adding a header nobody can act on.
 
+## What this does not cover
+
+- **A request that does carry an `Authorization` header.** The first quotation
+  above is unconditional about that case, and until 2026-12-26 this server
+  ignored the header. It is now answered 401, with a challenge naming the scheme
+  the client used, whose `realm` is `token service`.
+- **`/introspect`.** RFC 7662 §2.3 describes a 401 for a caller whose credentials
+  are not accepted, and cites the same section of RFC 6749. The answer here is
+  the 400 decided above, at every endpoint.
+
 ## Consequences
 
-- Client authentication failures and malformed requests now share status 400 and differ only in the `error` member. That is accurate: both are client errors, and the `error` code is where OAuth puts the distinction.
+- With the one exception above, client authentication failures and malformed requests now share status 400 and differ only in the `error` member. That is accurate: both are client errors, and the `error` code is where OAuth puts the distinction.
 - A client that branches on 401 to mean "re-authenticate" needs to branch on the `error` member instead, which is what RFC 6749 intends.
-- `tests/unit/test_token_endpoint.py` asserts 400 for every authentication failure.
+- `tests/unit/test_token_endpoint.py` asserts 400 for a failed client assertion, whatever is wrong with it.
 
 ## Honest limitation
 

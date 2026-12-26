@@ -61,8 +61,10 @@ the server, and verifies the evidence in a third process. Abridged output:
                 scope: inventory.read inventory.write
        [1] ok   agent -> frontend
                 scope: inventory.read
+                limit: to https://api.local/billing https://api.local/orders only
        [2] ok   frontend -> backend
                 scope: inventory.read
+                limit: to https://api.local/billing only
                 token: signed by the token service, and it matches this record
 
      PASS - every hop is signed, with a key you supplied, by the party that
@@ -76,7 +78,8 @@ the server, and verifies the evidence in a third process. Abridged output:
 
             Still on the server's word: whether anything was revoked, and,
             for each record not marked as matched by a signed token, its
-            identifier, audience, times and exact scope.
+            identifier, audience, times and exact scope, and the key it is
+            bound to, if any.
 
 10. The same bundle with one assertion's scope widened by hand:
 
@@ -145,7 +148,11 @@ Three things make a chain checkable:
 
 The verifier is deliberately a separate program: it uses a different JOSE
 library from the server (PyJWT, not joserfc), reimplements the hash, and imports
-nothing from the server. A bug would have to exist twice to cancel out.
+nothing from the server. A bug would have to exist twice to cancel out. (Both
+libraries call `cryptography` for the signature itself, so that one layer is
+shared.) Two programs can also disagree, so a test makes assertions with odd
+things about them and requires that whatever the server issues for them, the verifier
+passes.
 
 And each token can be bound to a key its holder proves possession of (DPoP),
 so that a copy of a token is not a way into the chain.
@@ -199,12 +206,12 @@ whoever supplies the bundle, and a key set that turns out to contain a client's
 key is refused ([ADR 0010](docs/adr/0010-token-bound-evidence.md)).
 
 What stays the server's word even then: whether a token was revoked, and the
-identifier, audience, times and exact scope of any earlier record whose token
-was not supplied. And nothing here is about *use*: the service issued the token;
+identifier, audience, times, exact scope and key binding of any earlier record
+whose token was not supplied. And nothing here is about *use*: the service issued the token;
 what it was used for is the resource server's knowledge.
 
 The verifier prints the applicable list with every PASS, and tests pin both
-boundaries so the documents cannot drift from the code.
+boundaries.
 
 So the question a PASS answers is "did the parties named here agree to this, and
 did the service issue a token for it?", not "what was done with it?". The first
@@ -268,7 +275,9 @@ and SPIFFE are covered in [docs/prior-art.md](docs/prior-art.md).
   screen or login. Leaving out the browser-facing half is what keeps this small
   enough to test properly — [ADR 0001](docs/adr/0001-no-authorization-endpoint.md).
 - **No persistence.** Keys and stores live in process memory and are lost on
-  restart, and the server must run as a **single worker process**.
+  restart, and the server must run as a **single worker process**. When the
+  store is full the longest-expired evidence goes, newest hop first, so export
+  what you need to keep.
 - **No rate limiting, no dynamic client registration, no mTLS.** Tokens can be
   sender-constrained with DPoP; there is no server nonce for it.
 - **It is not an identity governance platform.** The registry records who owns
@@ -287,23 +296,24 @@ about refusals.
 |---|---|
 | `tests/unit` | Each component does what it says |
 | `tests/negative` | Bad input is refused, including property-based tests that state rules ("no altered assertion ever verifies") and let Hypothesis look for counter-examples |
-| `tests/interop` | PyJWT, which shares no code with the server, accepts its tokens; both demos run end to end |
+| `tests/interop` | A different JOSE library accepts the server's tokens; the verifier passes every hop the server issues for a long list of odd assertions; both demos run end to end |
 | `tests/differential` | Same requests against a real Keycloak |
-| `tools/mutate.py` | Removes a listed set of security checks one at a time — in the verifier, the hop-assertion code, the exchange, the evidence path, the registry's rules and the DPoP checks — and requires a test to notice each. A test that survives its own mutation is decoration |
+| `tools/mutate.py` | Removes a listed set of security checks one at a time — in the verifier, the hop-assertion code, the exchange, client authentication, keys, the token store, the evidence path, the registry's rules, the DPoP checks and the HTTP surface — and requires a test to notice each. A test that survives its own mutation is decoration |
 
 ```powershell
-.\check.ps1                                   # format, lint, every layer   (./check.sh elsewhere)
-.\.venv\Scripts\python.exe tools\mutate.py    # mutation tests, on a copy of the tree
+.\check.ps1                                   # format, lint, types, every layer   (./check.sh elsewhere)
+.\.venv\Scripts\python.exe tools\mutate.py    # mutation tests, on copies of the tree; takes the best part of an hour
 ```
 
-The mutation list is hand-written and covers what it lists, not every line:
-client authentication and token issuance are tested but not mutated by the tool.
+The mutation list is hand-written and covers what it lists, not every line. Give
+it the name of a target, such as `exchange`, to run part of it.
 
-Each phase was reviewed adversarially before the next began, and after Phase 5
-the repository was read cold by someone following only this page. After
-publication a written assessment listed eight weaknesses; three were fixed and
-the rest are recorded as open. What each pass found, including the defects that
-were embarrassing, is in [docs/reviews/](docs/reviews/).
+Each phase was reviewed adversarially before the next began, and the published
+repository has been read cold, assessed, evaluated hands-on and audited since.
+[docs/reviews/](docs/reviews/) has what each pass found, including the defects
+that were embarrassing. The [last one](docs/reviews/0009-outside-audit.md) made 50 findings
+and is the place to see what was wrong most recently, and what was left as it is
+on purpose.
 
 ## Using the pieces by hand
 
@@ -335,11 +345,11 @@ $env:STS_RESOURCE_AUDIENCES = '["https://api.local/inventory","https://api.local
 
 While the server runs, `http://127.0.0.1:8000/.well-known/oauth-authorization-server`,
 `/jwks.json` and `/healthz` show what it publishes, and its terminal shows the
-audit log: one line per token issued and per request refused, with the reason
-that the HTTP response deliberately leaves out.
+audit log: a line for each token issued, looked up or revoked and for each
+request refused, with the reason that the HTTP response deliberately leaves out.
 
 To write a client of your own, [docs/protocol.md](docs/protocol.md) lists every
-parameter and claim, and `demo/parties.py` is a working one in under a hundred
+parameter and claim, and `demo/parties.py` is a working one in about 140
 lines. [docs/operating.md](docs/operating.md) covers the settings and the
 failure modes.
 

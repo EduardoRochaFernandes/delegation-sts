@@ -43,9 +43,14 @@ right to it, a bad hop proof and a revoked ancestor all look the same to the
 client. The reason is written to the `sts.audit` logger, on stderr:
 
 ```text
-INFO sts.audit token_exchanged actor=frontend subject=agent jti=… from_jti=… depth=1 aud=… scope=…
-INFO sts.audit request_refused error=invalid_request reason=delegation_missing client='frontend' authenticated=yes path=/token
+INFO sts.audit token_exchanged actor=frontend subject=agent jti=… from_jti=… depth=1 aud=… scope=… bound=…
+INFO sts.audit request_refused error=invalid_request reason=delegation_missing client='frontend' authenticated=yes path='/token'
 ```
+
+There is a line for each token issued, exchanged, introspected or revoked, for
+each bundle exported, and for each refusal by one of those endpoints, with its
+`reason`. A path or method that does not exist is logged as
+`request_unroutable`. Reading the metadata, the keys or `/healthz` is not logged.
 
 `client` is the authenticated caller when there is one; otherwise it is the
 identity the request claimed, which proves nothing, and `authenticated=no` says
@@ -65,11 +70,10 @@ above all, is written as an escape, and a request's path is quoted and cut at
 every request, `/healthz` included, is answered `503 temporarily_unavailable`,
 no key is generated, and the reason is logged at `CRITICAL` once per worker. It
 does not exit, because under a process supervisor exiting is not refusing:
-`uvicorn` restarts a worker that dies at start-up, for ever. It cannot detect
-`uvicorn --workers 2`, which starts and then misbehaves.
+`uvicorn` restarts a worker that dies at start-up, for ever. Any value but `1`, `0` included, is read as asking for more. It cannot detect `uvicorn --workers 2`, which starts and then misbehaves.
 
-Signing keys, the replay cache, the token store and the assertion store are all
-in process memory. Two workers would each hold a different active signing key, so
+Signing keys, the replay cache and the token store, which holds the evidence, are
+all in process memory. Two workers would each hold a different active signing key, so
 the JWKS a client fetched might come from one worker and the token it had to
 verify from the other; a token issued by one could not be revoked through the
 other; and an assertion rejected as a replay by one would be accepted by the
@@ -86,11 +90,18 @@ is out of scope.
 ## Configuration
 
 Environment variables, prefixed `STS_`, or a `.env` file. Unrelated entries in a
-shared `.env` are ignored rather than fatal.
+shared `.env` are ignored rather than fatal. A name that begins with `STS_` and
+is not a setting is a different matter: it is logged as a warning at
+start-up, with the setting it was probably meant to be, because
+`STS_REQUIRE_DPOPS=true` looks to whoever wrote it like a server that requires
+DPoP. Which of the `require_…` settings are on is logged too.
+
+A setting that cannot be used stops the server, with exit status 1 and one line
+that names it.
 
 | Setting | Default | Notes |
 |---|---|---|
-| `issuer` | `http://localhost:8000` | Must be https, or http on localhost/127.0.0.1/::1. No path, query, fragment or userinfo — a prefix check once let `http://localhost.evil.com` through |
+| `issuer` | `http://localhost:8000` | Must be https, or http on localhost/127.0.0.1/::1. No path, query, fragment, userinfo or space, and a possible host and port — a prefix check once let `http://localhost.evil.com` through |
 | `signing_alg` | `ES256` | Or `RS256`. No `none`, no `HS*` |
 | `access_token_ttl_seconds` | 300 | |
 | `clock_skew_seconds` | 60 | |
@@ -102,15 +113,15 @@ shared `.env` are ignored rather than fatal.
 | `service_documentation` | the repository URL | Advertised in the metadata |
 | `log_level` | `INFO` | Level of the `sts` logger, including the audit trail |
 | `client_registry_path` | *(none)* | The registry file |
-| `resource_audiences` | *(empty)* | Cannot contain the issuer or this server's own endpoints |
+| `resource_audiences` | *(empty)* | A JSON list. Cannot contain the issuer or this server's own endpoints (compared without regard to case, a default port or a final slash), a value with a fragment or a space in it, or a URL with no possible host or port. URLs are what RFC 8707 has in mind; a plain name such as `inventory` is accepted, because RFC 8693's `audience` allows one and both parameters name the same list |
 | `require_delegation_assertions` | **true** | Turning it off returns the server to RFC 8693's unproven chain. A weakening, not a neutral option |
 | `require_token_bound_delegation` | false | When true, every hop assertion must name the token it delegates (`dlg.token_jti`). A delegator may always send it, and then it is enforced. Off by default because it breaks clients that do not |
 | `require_audience_entitlements` | false | When true, a client with no `may_request_audiences` or `may_target_audiences` list may have no resource, where by default it may have any. Turns the registry into an allow-list |
 | `require_dpop` | false | When true, every token request must carry a DPoP proof, so no bearer token is ever issued. A single client can be held to the same with `dpop_bound_access_tokens` in the registry |
 | `dpop_proof_max_age_seconds` | 60 | How long after its `iat` a proof is accepted, with `clock_skew_seconds` added on both sides: three minutes in all at the defaults. Between 1 and 300. Each proof costs the client one entry of its `replay_cache_max_entries_per_client` for that long, as each of its assertions does |
 | `require_client_governance` | false | When true, the server refuses a registry in which any client lacks an `owner`, a `purpose` or an `approved_by` |
-| `replay_cache_max_entries(_per_client)` | 50000 / 2000 | Per-client quota exists so one client cannot lock out the rest. Every authenticated request spends an entry for the life of its assertion, which is its remaining lifetime plus the clock tolerance. That caps one client at roughly 2000 ÷ (assertion lifetime + 60) requests a second: about 16 with 60-second assertions, under 6 with 300-second ones. A resource server that introspects on every call should use short assertions or a larger quota |
-| `token_store_max(_per_client)` | 50000 / 2000 | Same reason. Expired records are kept as evidence until space is needed, and then the oldest goes first. A client at its own quota displaces only its own expired records |
+| `replay_cache_max_entries(_per_client)` | 50000 / 2000 | Per-client quota exists so one client cannot lock out the rest. Every client assertion, DPoP proof and hop assertion a client presents is an entry in its one allowance until it could no longer be accepted: its remaining lifetime plus the clock tolerance. An ordinary client reaches 503 at roughly 2000 ÷ (assertion lifetime + 60) requests a second: about 16 with 60-second assertions, under 6 with 300-second ones, and half that if it sends a DPoP proof each time. It is not a rate limit, since an assertion used at the very end of its life costs almost nothing. A resource server that introspects on every call should use short assertions or a larger quota |
+| `token_store_max(_per_client)` | 50000 / 2000 | Same reason, and it bounds what one client can be issued: 2000 unexpired tokens. Expired records are kept as evidence until space is needed, and then the longest-expired goes first, never one that a recorded token was derived from. A client at its own quota displaces only its own; when the whole store is full, anybody's can go ([ADR 0015](adr/0015-evidence-is-part-of-the-token.md)) |
 
 Several of these are validated against each other at startup and will refuse to
 load rather than run in an unsafe combination.
@@ -122,7 +133,7 @@ private key material. See [clients.example.json](../clients.example.json).
 
 | Field | Meaning |
 |---|---|
-| `jwks` | The client's public keys, as JWKs, each with a `kid`. EC P-256 or RSA of at least 2048 bits, `use` absent or `sig`; anything else is refused. A key may belong to one client only, and may not carry `iat`, `nbf`, `exp` or `revoked`: the server does not enforce a validity period. Required |
+| `jwks` | The client's public keys, as JWKs, each with a `kid`. EC P-256 with coordinates of exactly 32 bytes, or RSA of 2048 to 4096 bits; base64url without padding; `use` absent or `sig`, and `key_ops`, if there, with `verify` in it. Anything else is refused. A key may belong to one client only, and may not carry `iat`, `nbf`, `exp` or `revoked`: the server does not enforce a validity period. Required |
 | `name`, `kind` | A label, and one of `agent`, `service`, `human-proxy`. Informational |
 | `allowed_scopes` | Ceiling on what this client may ever hold |
 | `max_delegation_depth` | The deepest position in a chain at which this client may **receive** authority: 1 lets it take a first hop, 0 means it can never be delegated to. It does not limit what the client may delegate onward — the client that starts a chain needs only 0 |
@@ -136,7 +147,7 @@ private key material. See [clients.example.json](../clients.example.json).
 | `valid_until` | An ISO 8601 date or date and time, UTC unless it says otherwise. A bare date is the last day the client works, to the end of that day. After it the client cannot authenticate, its assertions are no longer accepted, and no chain that acts for it or through a token it holds can be extended — as if it were inactive. Checked on every request. It does not revoke tokens already issued, and a client that has expired cannot revoke its own |
 | `active` | Must be a real boolean. `"false"` as a string is refused, because `bool("false")` is `True` |
 
-Any other field is refused, so a misspelt one cannot be silently ignored, and a client id may not begin with `dlg:`. A member written twice in one object is refused, where a JSON parser would quietly keep the second. Names are one line of printable text and a resource has no whitespace in it, so that nothing in the file can be mistaken for something else when it is printed.
+Any other field is refused, so a misspelt one cannot be silently ignored, and a client id may not begin with `dlg:` or `dpop:`. A member written twice in one object is refused, where a JSON parser would quietly keep the second. Names are one line of printable text and a resource has no whitespace in it, so that nothing in the file can be mistaken for something else when it is printed.
 
 A list that names a resource the server does not serve is not an error, but it
 refuses everything for that client and looks on the wire like any other
@@ -193,7 +204,8 @@ against what the service itself signed and neither can be recovered afterwards:
   presented to. It is a credential until it expires (300 seconds by default), so
   store it accordingly, or store it only once it has. Save it as plain text, one
   token in the file. UTF-8 with or without a byte-order mark is read; Windows
-  PowerShell's `>` writes UTF-16, which is not — use `Set-Content`.
+  PowerShell's `>` writes UTF-16, which is not — use `Set-Content`. The verifier
+  says so if it is given one.
 - **The service's published keys.** `GET /jwks.json`, saved whenever it changes.
   A signing key lives as long as the process and leaves the document after a
   rotation; a token cannot be checked later against a key nobody kept. Fetch it
@@ -211,7 +223,7 @@ Invoke-RestMethod http://127.0.0.1:8000/jwks.json | ConvertTo-Json -Depth 5 | Se
 
 | Option | |
 |---|---|
-| `--registry FILE` | The trust anchor: the deployment's client registry, taken from wherever it is kept under change control, **not** from the server being audited. A client it marks inactive is not trusted as a signer, no record may give a client a scope it does not allow, no client may stand deeper in a chain than its `max_delegation_depth` (0 when absent, as for the server), and no hop may involve a client whose `valid_until` had passed when the hop's token was issued |
+| `--registry FILE` | The trust anchor: the deployment's client registry, taken from wherever it is kept under change control, **not** from the server being audited. A client it marks inactive is not trusted as a signer, nobody inactive or unregistered may hold the newest token, no record may give a client a scope it does not allow, no client may stand deeper in a chain than its `max_delegation_depth` (0 when absent, as for the server), and no hop may involve a client whose `valid_until` had passed when the hop's token was issued |
 | `--keys FILE` | The alternative anchor: `{client_id: {"keys": [jwk, …]}}`, for keys obtained from each client directly. A key may carry `nbf` and `exp`; see "When a client rotates its key" below |
 | `--token FILE` | An access token from the chain, as its holder received it. Give the newest to learn whether the service issued a token for this chain; repeat the option for earlier ones. Needs `--server-keys` |
 | `--server-keys FILE` | The service's JWK Set, as **you** saved it from `/jwks.json`. Needs `--token`. A set that contains one of the clients' keys is refused |
@@ -219,7 +231,7 @@ Invoke-RestMethod http://127.0.0.1:8000/jwks.json | ConvertTo-Json -Depth 5 | Se
 | `--issuer URL` | **Required.** The deployment being audited. A bundle names its own issuer, so one from somewhere else is consistent with itself |
 | `--as-of TIME` | A moment at which you independently know the newest token was in use. Nothing in the chain may be dated later, and the moment must fall within that token's recorded life |
 | `--skew SECONDS` | Clock tolerance, 60 by default. Use the server's `clock_skew_seconds` |
-| `--include-inactive` | With `--registry`: trust clients it marks inactive too, to audit a chain from before one was disabled |
+| `--include-inactive` | With `--registry`: accept clients it marks inactive too, as signers and as the last holder, to audit a chain from before one was disabled |
 | `--json` | Machine-readable output |
 
 The bundle carries its own copy of the keys, and the verifier **never uses
@@ -289,10 +301,13 @@ it exits 0 when both happened as they should. The server stays up on
 |---|---|
 | Every request is `invalid_client` | Empty registry, or `kid` not in the client's registered keys |
 | `/token` returns `invalid_target` | `STS_RESOURCE_AUDIENCES` unset, or more than one configured and no `resource` sent |
-| Exchange returns `invalid_request` with no detail | By design: unknown token, not-permitted caller, bad hop proof and inactive actor are deliberately indistinguishable. The real cause is in the audit log as a `reason_code` |
-| `503 temporarily_unavailable` | A quota or a store is full: the client's own replay or token quota, or the assertion store holding nothing but live evidence. Retry after the interval given |
+| Exchange returns `invalid_request` with no detail | By design: unknown token, not-permitted caller, bad hop proof and inactive actor are deliberately indistinguishable. The real cause is in the audit log as `reason=` |
+| `503 temporarily_unavailable` | A quota or a store is full: the client's own replay or token quota, or the whole token store holding nothing that has expired. Retry after the interval given, with a new client assertion and DPoP proof |
+| `delegation_member_unknown` in the audit log | The delegator put a member in `dlg` that this server does not know, such as `resources` for `resource`. It is refused because the limit would not be enforced |
+| `delegation_crit_unsupported`, `assertion_crit_unsupported` or `dpop_crit_unsupported` | The JWT's header has a `crit`. This server implements no extensions |
 | A hop proof is refused as replayed | An assertion authorises one exchange. A request that is refused, or accepted and then answered 503 because a store or quota was full, does not spend it; an exchange that issued a token does |
-| `400 invalid_request` before anything else is looked at | The body is not `application/x-www-form-urlencoded`, or is larger than 64 KiB, or repeats a parameter |
+| `400 invalid_request` before anything else is looked at | The body is not `application/x-www-form-urlencoded`, or is larger than 64 KiB, or repeats a parameter, or has more than 100, or the request sends `Content-Type` or `Content-Length` twice |
+| `401` with a `WWW-Authenticate` header | The client sent an `Authorization` header. This server authenticates a client only by `client_assertion` in the body |
 | `invalid_client` from a client that worked against another server | Its assertion's `aud` is the token endpoint URL. It must be the issuer identifier, alone — [ADR 0009](adr/0009-assertion-audience.md) |
 | Tokens stop verifying after a restart | Keys are regenerated. Expected |
 | Every request, health check included, is `503`, and the log says `STS is NOT serving` | An environment variable asks for more than one worker. Run one |
@@ -305,12 +320,13 @@ it exits 0 when both happened as they should. The server stays up on
 | A token works at this server and is refused by a resource server | It is bound to a key and was sent as `Authorization: Bearer`, or without a proof. See `demo/resource_server.py` |
 | The registry is refused with "does not enforce a key's validity period" | A JWK in it carries `iat`, `nbf`, `exp` or `revoked`. Those belong in the auditor's `--keys` file |
 | The verifier says a token "is signed with key …, which is not among the token service's keys" | The key set was saved after that key left `/jwks.json`, or before a restart replaced it, or it is another deployment's |
+| The verifier says a token "is signed with a key that is also" a client's | The file given as `--server-keys` holds a client's key. Fetch `/jwks.json` again, yourself |
 | The verifier says a record "does not match the token the service signed" | The bundle was altered after export, or the token belongs to a different record than the one it was filed with. The message names the claims that differ |
 
 ## Development
 
 ```powershell
-.\check.ps1                                   # format, lint, unit, negative, interop, full
+.\check.ps1                                   # format, lint, types, unit, negative, interop, full
 .\.venv\Scripts\python.exe tools\mutate.py    # mutation tests, on a copy of the tree
 .\.venv\Scripts\python.exe -m demo.run_demo   # the chain, in one process
 .\.venv\Scripts\python.exe -m demo.live       # the chain, over real HTTP

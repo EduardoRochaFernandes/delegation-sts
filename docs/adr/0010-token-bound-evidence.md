@@ -37,7 +37,8 @@ For each token:
 3. its `iss` is the issuer being audited;
 4. its `jti` belongs to a record in the bundle;
 5. its `sub`, `client_id`, `aud`, `scope`, `act`, `chain_hash`, `iat` and `exp`
-   are that record's. Scope is compared as a set of words, and times to the
+   are that record's, and so is the key it is bound to (`cnf.jkt`,
+   [ADR 0014](0014-sender-constrained-tokens.md)). Scope is compared as a set of words, and times to the
    whole second, because that is the precision the token carries;
 6. the key that verified it is not also one of the clients' keys. A key set
    with a client's key in it would let that client sign as the service, and the
@@ -131,8 +132,8 @@ wants to audit later must keep a copy of `/jwks.json` whenever it changes.
   delegator, so they cannot invent a hop nobody authorised.
 - **Without the token the verdict is the old one**, and the output says that
   nothing was checked against a token the service signed.
-- The first-hop assertion is still not bound to one particular root token
-  ([ADR 0007](0007-hop-proofs.md)). The token check does not change that: it
+- The first-hop assertion is bound to one particular root token only when the
+  delegator names it ([ADR 0012](0012-assertion-names-token-and-destination.md)). The token check does not change that: it
   shows which chain the service issued a token for, not which root token the
   delegator had in mind.
 

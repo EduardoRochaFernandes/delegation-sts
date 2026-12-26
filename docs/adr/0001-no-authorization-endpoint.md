@@ -14,7 +14,7 @@ The same section, however, lists `response_types_supported` as REQUIRED without 
 
 1. Omit `authorization_endpoint` entirely.
 2. Include `response_types_supported` as an **empty array** rather than omitting it.
-3. Include `response_modes_supported` and `code_challenge_methods_supported` as empty arrays too, for the same reason.
+3. ~~Include `response_modes_supported` and `code_challenge_methods_supported` as empty arrays too, for the same reason.~~ Changed on 2026-12-26: they are left out. The reason never applied to them, since RFC 8414 makes both optional, and its §3.2 says that "claims with zero elements MUST be omitted from the response". An empty `scopes_supported` is left out for the same reason.
 
 ## Rationale
 
@@ -24,7 +24,7 @@ Serving a non-empty value such as `["code"]` would be worse than either option �
 
 ## Honest limitation
 
-This is a judgement call, not a conformance claim. A strict reading of RFC 8414 could hold that an empty `response_types_supported` is itself non-conformant, since the member exists to enumerate supported values and there are none. **Do not describe this server as "RFC 8414 conformant" without qualification.** Describe it as implementing RFC 8414 metadata for an authorization server with no front channel, and point at this ADR.
+This is a judgement call, not a conformance claim. For this one member the RFC gives two instructions that a server with no response types cannot both follow: §2 makes it REQUIRED, and §3.2 forbids a member with nothing in it. Whichever is chosen, the document breaks the other. A client that checks for required members is likelier to exist, and fails harder, than one that rejects an empty list. **Do not describe this server as "RFC 8414 conformant" without qualification.** Describe it as implementing RFC 8414 metadata for an authorization server with no front channel, and point at this ADR.
 
 Not checked, and still worth checking: whether any published profile (for example an OAuth 2.0 security BCP or a workload-identity profile) addresses metadata for authorization servers without an authorization endpoint. If one does, follow it and supersede this ADR.
 
