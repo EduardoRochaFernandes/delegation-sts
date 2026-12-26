@@ -33,8 +33,10 @@ Four rules make it evidence rather than decoration:
    already recorded. An assertion signed by anyone else is not evidence of *this*
    hop, however valid it is in itself.
 2. **The assertion is bound to one chain position** by `parent_hash`, which must
-   equal the subject token's `chain_hash`. The same proof cannot be replayed onto
-   another chain, or onto another token in the same chain.
+   equal the subject token's `chain_hash`. From the second hop on, the same proof fits
+   no other chain, and no other token in the same one. A first hop has no hash to
+   name, so its proof fits any token the delegator holds for that subject, once;
+   [ADR 0012](0012-assertion-names-token-and-destination.md) lets it name the token.
 3. **Scope is bounded by what was actually delegated**, on top of the subject
    token's scope and the acting client's registration. Three ceilings, narrowing
    only.

@@ -1,9 +1,9 @@
 """What the RFCs say a request may look like, and what the answer is when it does not.
 
-An outside audit read the server against the documents it cites. These are the
+An audit read the server against the documents it cites. These are the
 places it was right: an answer with the wrong code, a request accepted that the
 RFC says to refuse, and one refused that the RFC says to accept.
-``docs/reviews/0009-outside-audit.md`` lists them, and the ones left as they are.
+``docs/reviews/0009-full-audit.md`` lists them, and the ones left as they are.
 """
 
 from __future__ import annotations

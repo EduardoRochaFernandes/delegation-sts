@@ -26,6 +26,27 @@ The gate has already earned its place: it caught two test files sharing the
 basename `test_placeholder.py`, which pytest cannot import together. The unit
 tests passed; the gate did not.
 
+### What the layers are for
+
+Rejecting correctly is the skill this project is about, so most of the suite is
+about refusals.
+
+| Layer | What it establishes |
+|---|---|
+| `tests/unit` | Each component does what it says |
+| `tests/negative` | Bad input is refused, including property-based tests that state rules ("no altered assertion ever verifies") and let Hypothesis look for counter-examples |
+| `tests/interop` | A different JOSE library accepts the server's tokens; the verifier passes every hop the server issues for a long list of odd assertions; both demos run end to end |
+| `tests/differential` | Same requests against a real Keycloak |
+| `tools/mutate.py` | Removes a listed set of security checks one at a time — in the verifier, the hop-assertion code, the exchange, client authentication, keys, the token store, the evidence path, the registry's rules, the DPoP checks and the HTTP surface — and requires a test to notice each. A test that survives its own mutation is decoration |
+
+```powershell
+.\check.ps1                                   # format, lint, types, every layer   (./check.sh elsewhere)
+.\.venv\Scripts\python.exe tools\mutate.py    # mutation tests, on copies of the tree; takes the best part of an hour
+```
+
+The mutation list is hand-written and covers what it lists, not every line. Give
+it the name of a target, such as `exchange`, to run part of it.
+
 ## 2. Adversarial review of every increment
 
 Each increment gets an adversarial review pass that works from the code and the
@@ -59,8 +80,8 @@ before the next increment starts.
 | A second cold read, after those fixes | 2026-12-23 | The server-side claim held again. The verifier passed a bundle with no signature in it and a chain over a subject who never signed; a 503 still spent the delegator's assertion; an RFC was claimed and half implemented. All fixed. [Review 0006, second addendum](reviews/0006-phase-5.md) |
 | After publication — token-bound evidence, governance | 2026-12-23/24 | Three of eight weaknesses in a written assessment fixed, then two defects and the gaps within reach from a hands-on evaluation. [Review 0007](reviews/0007-after-publication.md) |
 | Phase 6 — sender-constrained tokens | 2026-12-24 | A 512-bit key accepted as a proof key, one key with many thumbprints, a reference check that let any proof in. All fixed. [Review 0008](reviews/0008-phase-6.md) |
-| An outside audit of 0.8.0 | 2026-12-26 | 50 findings. No forged chain passed; genuine ones could be unverifiable or be erased by others. [Review 0009](reviews/0009-outside-audit.md) |
-| The same auditor, on 0.9.0 | 2026-12-26 | The fixes confirmed. The last client of a chain could still erase its own hop, and three defences had no test. [Review 0009, addendum](reviews/0009-outside-audit.md) |
+| A full audit of 0.8.0 | 2026-12-26 | 50 findings. No forged chain passed; genuine ones could be unverifiable or be erased by others. [Review 0009](reviews/0009-full-audit.md) |
+| A second audit, of 0.9.0 | 2026-12-26 | The fixes confirmed. The last client of a chain could still erase its own hop, and three defences had no test. [Review 0009, addendum](reviews/0009-full-audit.md) |
 
 **Every review ended with defects that had to be fixed before the next phase.**
 That is the process working, not failing. In each case the fix was re-verified
@@ -104,7 +125,7 @@ rule, build the fixture so that *only* that rule can make it pass.
 [review 0007](reviews/0007-after-publication.md): 115, then 156 with a fifth
 target for the registry's rules; 146 killed, 10 equivalent, none surviving.
 After Phase 6, with a sixth target for DPoP: 219. After
-[review 0009](reviews/0009-outside-audit.md), with four more for keys, client
+[review 0009](reviews/0009-full-audit.md), with four more for keys, client
 authentication, the token store and the HTTP surface: 334, and 352 after its
 addendum.
 

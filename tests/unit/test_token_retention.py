@@ -1,6 +1,6 @@
 """What the token store discards, and what it never does.
 
-An outside audit filled one client's quota and found another client's evidence
+An audit filled one client's quota and found another client's evidence
 gone: the store let the client that started a chain push out the record at its
 root, and the bundle for the rest of it then failed. Assertions were in a second
 store with no quota at all. A second look found that the *last* client of a chain

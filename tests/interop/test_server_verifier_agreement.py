@@ -2,9 +2,9 @@
 
 The two programs apply the same rules with different code and different JOSE
 libraries. That is what makes a PASS worth something, and it is also how they
-came to disagree: an outside audit found four assertions and one client key that
+came to disagree: an audit found four assertions and one client key that
 the server accepted and the verifier refused. Each was a token issued for a
-delegation nobody could ever show to be genuine. ``docs/reviews/0009-outside-audit.md``
+delegation nobody could ever show to be genuine. ``docs/reviews/0009-full-audit.md``
 has the account.
 
 Every deviation below was tried on its own by hand first. Here each is tried on

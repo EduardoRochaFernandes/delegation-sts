@@ -7,7 +7,7 @@
 
 The server kept two stores: one for tokens, one for the hop assertions behind
 them. Each was bounded and each gave up its oldest expired entries when it was
-full. An outside audit ([review 0009](../reviews/0009-outside-audit.md)) showed
+full. An audit ([review 0009](../reviews/0009-full-audit.md)) showed
 that the two together did not keep what the project promises to keep:
 
 - **The assertion store had no quota per client.** Any registered client could
@@ -43,8 +43,8 @@ is answered `503` instead.
 **The newest hop.** The first version of this decision protected every record of
 a chain but the last. Nothing depends on that one, so it went as soon as its
 holder needed room, and its holder is the client that was handed the authority:
-the one whose conduct an auditor would be asking about. The audit's author
-came back, asked for 2,000 tokens in that client's name, and the hop was gone
+the one whose conduct an auditor would be asking about. A second
+audit asked for 2,000 tokens in that client's name, and the hop was gone
 without a line in the log. So:
 
 - A hop **signed by another client** is never discarded to make room for its

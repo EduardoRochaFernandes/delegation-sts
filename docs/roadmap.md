@@ -25,7 +25,7 @@ delegation chain and their tests ([ADR 0001](adr/0001-no-authorization-endpoint.
 | **After publication** | Not planned: three weaknesses named by a written assessment of the published repository | Each is fixed with a test that only that fix can pass, or recorded as open | The verifier checks a bundle against a token the service signed, refuses the cycles the server refuses, and reads a key's validity period. [Review 0007](reviews/0007-after-publication.md) |
 | **6 — Sender-constrained tokens** | Not in the original plan's five phases; the first item of "not done" since the start. DPoP (RFC 9449) at the token endpoint | A copy of a token is refused by a resource server that checks; a bound chain stays bound; every §4.3 check has a test | Done. [ADR 0014](adr/0014-sender-constrained-tokens.md), [Review 0008](reviews/0008-phase-6.md) |
 | **After a hands-on evaluation** | Not planned: two defects it found, and the declared gaps it reproduced that were within reach | As above | An audit line cannot be forged; several workers serve nothing. A delegator can name its token and its destination; a client can be held to the resources it may ask for and look up; a registration has an owner, an approver and an end, and the registry can be reviewed. Same review, its addenda; [ADR 0012](adr/0012-assertion-names-token-and-destination.md), [ADR 0013](adr/0013-who-answers-for-a-client.md) |
-| **After an outside audit** | Not planned: 50 findings about version 0.8.0 | Each is reproduced, then fixed with a test that only the fix can pass, or left with the reason written down | Done. Server and verifier are held to each other by a test, the evidence is part of the token's record, and keys are read by one strict function. A second look by the same auditor found that the last client of a chain could still erase its own hop; fixed too. [ADR 0015](adr/0015-evidence-is-part-of-the-token.md), [Review 0009](reviews/0009-outside-audit.md) |
+| **After a full audit** | Not planned: 50 findings about version 0.8.0 | Each is reproduced, then fixed with a test that only the fix can pass, or left with the reason written down | Done. Server and verifier are held to each other by a test, the evidence is part of the token's record, and keys are read by one strict function. A second audit, of the fixes, found that the last client of a chain could still erase its own hop; fixed too. [ADR 0015](adr/0015-evidence-is-part-of-the-token.md), [Review 0009](reviews/0009-full-audit.md) |
 
 ## Phase 5 against its own criterion
 
@@ -35,7 +35,7 @@ delegation chain and their tests ([ADR 0001](adr/0001-no-authorization-endpoint.
 | Evidence export | `POST /evidence`, [ADR 0008](adr/0008-evidence-export.md) |
 | Differential tests against Keycloak | 21 comparisons against a real 26.8.4, run in CI |
 | Property-based tests | Rules over generated input, for the verifier and the server |
-| An outside read | Done after the push, from a fresh clone. It found real defects; see review 0006's addendum |
+| A cold read | Done after the push, from a fresh clone. It found real defects; see review 0006's addendum |
 | Demo from `docker compose up` | Written, and run by CI on every push. **Not run on a local Docker installation**: the development machine has none |
 | A recorded five-minute demo | **Not recorded.** The script is in [demo-script.md](demo-script.md) |
 

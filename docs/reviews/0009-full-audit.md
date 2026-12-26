@@ -1,11 +1,16 @@
-# Review 0009 — An outside audit of version 0.8.0
+# Review 0009 — A full audit of version 0.8.0
 
-**Date:** 2026-12-26 · **Method:** somebody else audited the published
-repository from a fresh clone: ran it, attacked it, re-implemented a client from
-the documents alone, mutated code outside the reach of `tools/mutate.py`, and
-checked 112 statements in the documents one by one. The report came with a
-script for nearly every finding. Each finding was reproduced here before
-anything was changed.
+**Date:** 2026-12-26 · **Method:** the published repository was
+audited from a fresh clone: run, attacked, a client re-implemented from the
+documents alone, code mutated outside the reach of `tools/mutate.py`, and 112
+statements in the documents checked one by one. The report came with a script
+for nearly every finding. Each finding was reproduced here before anything was
+changed.
+
+The report does not name its author, so this is **not offered as an independent
+review by an identified expert**; that is still missing, as
+[review 0007](0007-after-publication.md) says. What it found can be checked
+without knowing who found it: each row below has a test.
 
 The attacks on the protocol itself were all refused, and no bundle got a PASS it
 should not have had when the key files were what they claim to be. What the
@@ -167,9 +172,9 @@ one this audit came back to from several sides: **all state is in memory.**
 Whatever evidence is kept now reaches its root, but it is still kept only while
 the process lives and the store has room.
 
-## Addendum: the auditor came back
+## Addendum: the fixes, audited in turn
 
-**Same day, version 0.9.0.** The same auditor checked this document against a
+**Same day, version 0.9.0.** A second report, in the same form, checked this document against a
 fresh clone. All eight high findings were confirmed fixed, and nothing announced
 here was missing from the code. Three new problems, none of them high:
 

@@ -23,7 +23,7 @@ Both defaults are deliberate: a server that has not been told who it serves
 should refuse, not invent.
 
 For a registry with keys you actually hold, and the full sequence of commands,
-see "Using the pieces by hand" in the [README](../README.md):
+see [by-hand.md](by-hand.md):
 
 ```powershell
 .\.venv\Scripts\python.exe -m demo.live prepare --registry-dir demo-data --keys-dir demo-data

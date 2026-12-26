@@ -1,8 +1,8 @@
 """The verifier reads its inputs as strictly as the server reads them.
 
-An outside audit compared the two programs. Every test here is a case in which
+An audit compared the two programs. Every test here is a case in which
 the verifier was the more generous of them, or in which what it printed was not
-all it knew. ``docs/reviews/0009-outside-audit.md`` has the account; the other
+all it knew. ``docs/reviews/0009-full-audit.md`` has the account; the other
 direction, evidence the server accepted and the verifier refused, is
 ``tests/interop/test_server_verifier_agreement.py``.
 """

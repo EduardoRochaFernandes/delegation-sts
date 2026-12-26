@@ -64,7 +64,7 @@ reader deciding whether to look further; the complete list is here.
 | The actor erased from the record (impersonation) | Only delegation is implemented; there is no code path that omits `act` (ADR 0005) | `test_an_exchange_records_the_actor_and_keeps_the_subject` |
 | **A hop that nobody authorised** | An exchange requires a `delegation_assertion` signed by the party the chain says must authorise it | `test_an_exchange_without_a_hop_proof_is_refused` |
 | **A client signing its own authorisation** | The expected delegator comes from the chain, never from the request | `test_a_client_cannot_sign_its_own_authorisation` |
-| **A hop proof replayed onto another chain** | `parent_hash` binds it to one chain position; `jti` makes it single-use | `test_a_second_hop_must_carry_the_first_hops_chain_hash`, `test_a_hop_with_no_parent_hash_cannot_extend_a_chain` |
+| **A hop proof replayed onto another chain** | `parent_hash` binds it to one chain position; `jti` makes it single-use. On a first hop the position is "the beginning", which every token of that delegator for that subject shares: only `token_jti` ties it to one | `test_a_second_hop_must_carry_the_first_hops_chain_hash`, `test_a_hop_with_no_parent_hash_cannot_extend_a_chain` |
 | A forged signature under the delegator's real `kid` | Verified against that client's registered key | `test_a_signature_from_another_key_under_the_delegators_kid_is_refused` |
 | Scope beyond what was actually delegated | A third ceiling, on top of the subject token and the actor's registration | `test_scope_is_bounded_by_what_was_actually_delegated` |
 | An altered chain passing an audit | Recomputed offline by `verifier/`, with PyJWT and its own hash implementation | `tests/unit/test_verifier.py` |

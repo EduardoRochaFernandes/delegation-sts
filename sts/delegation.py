@@ -21,9 +21,12 @@ given, because it cannot produce the delegator's signature.
 * first hop — the client the subject token was issued to (`subject.client_id`);
 * later hops — the outermost actor already recorded in the chain.
 
-**The assertion is bound to one chain.** It carries `parent_hash`, which must
-equal the subject token's `chain_hash`. The same assertion therefore cannot be
-replayed onto a different chain, or onto a different token in the same chain.
+**The assertion is bound to one place in a chain.** It carries `parent_hash`,
+which must equal the subject token's `chain_hash`. From the second hop on, the
+same assertion therefore fits no other chain, and no other token in this one. On
+the first hop there is no hash to carry, and the assertion fits any token its
+delegator holds for the same subject, unless it names one with `token_jti`
+(ADR 0012), which a deployment can require. Either way it is accepted once.
 
 **The chain is hash-linked.** Each token records
 
@@ -272,8 +275,8 @@ def verify_delegation_assertion(
     parent_hash = grant.get("parent_hash")
     if parent_hash is not None and not isinstance(parent_hash, str):
         raise InvalidDelegation("delegation_parent_hash_shape")
-    # Binds the assertion to one chain: without this it could be replayed onto
-    # any other token the same delegator ever authorised.
+    # Binds the assertion to one place in a chain: without this one made for a
+    # later hop would fit any other token of the same delegator's.
     if (parent_hash or None) != (expected_parent_hash or None):
         raise InvalidDelegation("delegation_parent_hash_mismatch")
 

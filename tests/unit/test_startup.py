@@ -1,6 +1,6 @@
 """An operator's mistake is found at start-up, and said in one line.
 
-An outside audit set ``STS_REQUIRE_DPOPS=true``, and got a server that issued
+An audit set ``STS_REQUIRE_DPOPS=true``, and got a server that issued
 bearer tokens and said nothing. It named a registry file that did not exist, and
 got sixty lines of traceback with the cause at the end.
 """
