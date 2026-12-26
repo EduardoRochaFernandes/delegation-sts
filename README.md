@@ -311,9 +311,9 @@ it the name of a target, such as `exchange`, to run part of it.
 Each phase was reviewed adversarially before the next began, and the published
 repository has been read cold, assessed, evaluated hands-on and audited since.
 [docs/reviews/](docs/reviews/) has what each pass found, including the defects
-that were embarrassing. The [last one](docs/reviews/0009-outside-audit.md) made 50 findings
-and is the place to see what was wrong most recently, and what was left as it is
-on purpose.
+that were embarrassing. The [last one](docs/reviews/0009-outside-audit.md) made 50 findings,
+and three more when its author came back to check the fixes. It is the place to
+see what was wrong most recently, and what was left as it is on purpose.
 
 ## Using the pieces by hand
 

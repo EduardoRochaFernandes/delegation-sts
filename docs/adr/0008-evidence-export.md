@@ -53,7 +53,7 @@ by the server having thrown it away:
   erase the evidence for every other client's chains. The second still let
   whoever started a chain erase its beginning, and kept the assertions in a
   store with no quota at all; [ADR 0015](0015-evidence-is-part-of-the-token.md)
-  replaced both.
+  replaced both, and then had to be amended for the *last* client of a chain.
 
 ## Honest limitations
 

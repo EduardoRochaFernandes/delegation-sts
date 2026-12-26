@@ -166,3 +166,37 @@ Everything the threat model lists under "Not defended", and first among them the
 one this audit came back to from several sides: **all state is in memory.**
 Whatever evidence is kept now reaches its root, but it is still kept only while
 the process lives and the store has room.
+
+## Addendum: the auditor came back
+
+**Same day, version 0.9.0.** The same auditor checked this document against a
+fresh clone. All eight high findings were confirmed fixed, and nothing announced
+here was missing from the code. Three new problems, none of them high:
+
+| Found | Now |
+|---|---|
+| **The last client of a chain could erase the evidence of its own hop** (R2-002, medium). Nothing depends on the newest record, so asking for 2,000 tokens after it expired was enough, and no line of the log said so. The gaps in the threat model gave evidence up only at a restart or when the whole store was full | A hop another client signed no longer makes room for its holder's own tokens, and every hop that is discarded is named in the audit log. [ADR 0015](../adr/0015-evidence-is-part-of-the-token.md) is amended |
+| `tools/mutate.py` stopped halfway on Windows when a test printed a byte the console's code page does not have (R2-001, low) | The output is read as UTF-8, and what is not is replaced. The same defect had been fixed in a test (PORT-002) without looking for it elsewhere; two other places that could have had it were changed as well |
+| Three defences could be removed with no test failing (R2-003, low): a released `jti` forgotten in both places it is kept, the client keys in the bundle being compared with the service's, and a request being judged no earlier than its token | Each has a test and a mutation, and so has the answer to a chain that does not reach its root. The report's fifth, `application/` taken off a `typ` only once, changes no verdict, and is labelled equivalent |
+
+**What was recommended for the first and not done.** The report's preferred fix
+was to keep delegated hops out of the client's quota and discard them only when
+the whole store is full. That undoes the 0.9.0 fix from the other side: one client
+could then fill the store with expired hops, and what goes next is other people's
+evidence. The hops have an allowance of their own instead, with a limit.
+
+**What that leaves.** Two clients that work together, one signing and the other
+exchanging, can still push an old hop out, with 2,000 new ones at most. Each one lost is in
+the log. Only evidence that is written somewhere outside the process answers this
+properly, and that is still not done.
+
+**What reviewing this fix found.** The first version of it moved expired hops out
+of the quota when the holder next needed room, and discarded those over the limit
+at that moment. A client with more hops than its limit could therefore still
+get rid of the oldest by asking for a token of its own. The limit is now applied
+when a hop arrives and at no other time. The property-based test for it could also
+fail on correct code, though rarely, and states a stronger rule now.
+
+The first finding is worth a sentence more. The ADR said that evidence leaves
+"from the newest end of a chain", which was true, and nobody asked whose end that
+is.

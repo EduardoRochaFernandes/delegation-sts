@@ -48,8 +48,8 @@ INFO sts.audit request_refused error=invalid_request reason=delegation_missing c
 ```
 
 There is a line for each token issued, exchanged, introspected or revoked, for
-each bundle exported, and for each refusal by one of those endpoints, with its
-`reason`. A path or method that does not exist is logged as
+each bundle exported, for each hop discarded to make room, and for each refusal
+by one of those endpoints, with its `reason`. A path or method that does not exist is logged as
 `request_unroutable`. Reading the metadata, the keys or `/healthz` is not logged.
 
 `client` is the authenticated caller when there is one; otherwise it is the
@@ -121,7 +121,7 @@ that names it.
 | `dpop_proof_max_age_seconds` | 60 | How long after its `iat` a proof is accepted, with `clock_skew_seconds` added on both sides: three minutes in all at the defaults. Between 1 and 300. Each proof costs the client one entry of its `replay_cache_max_entries_per_client` for that long, as each of its assertions does |
 | `require_client_governance` | false | When true, the server refuses a registry in which any client lacks an `owner`, a `purpose` or an `approved_by` |
 | `replay_cache_max_entries(_per_client)` | 50000 / 2000 | Per-client quota exists so one client cannot lock out the rest. Every client assertion, DPoP proof and hop assertion a client presents is an entry in its one allowance until it could no longer be accepted: its remaining lifetime plus the clock tolerance. An ordinary client reaches 503 at roughly 2000 ÷ (assertion lifetime + 60) requests a second: about 16 with 60-second assertions, under 6 with 300-second ones, and half that if it sends a DPoP proof each time. It is not a rate limit, since an assertion used at the very end of its life costs almost nothing. A resource server that introspects on every call should use short assertions or a larger quota |
-| `token_store_max(_per_client)` | 50000 / 2000 | Same reason, and it bounds what one client can be issued: 2000 unexpired tokens. Expired records are kept as evidence until space is needed, and then the longest-expired goes first, never one that a recorded token was derived from. A client at its own quota displaces only its own; when the whole store is full, anybody's can go ([ADR 0015](adr/0015-evidence-is-part-of-the-token.md)) |
+| `token_store_max(_per_client)` | 50000 / 2000 | Same reason, and it bounds what one client can be issued: 2000 unexpired tokens. Expired records are kept as evidence until space is needed, and then the longest-expired of the tokens nobody delegated goes first, never one that a recorded token was derived from. A client at its own quota displaces only tokens it asked for itself. It may hold as many hops signed by other clients again, and those give way only to newer ones; when the whole store is full, anybody's can go ([ADR 0015](adr/0015-evidence-is-part-of-the-token.md)) |
 
 Several of these are validated against each other at startup and will refuse to
 load rather than run in an unsafe combination.
@@ -195,6 +195,20 @@ ones addressed elsewhere. [ADR 0008](adr/0008-evidence-export.md) has the reason
 Records live in process memory. They are kept after a token expires, until
 space is needed, but a restart loses them, so **export a bundle while the
 server that issued the chain is still running**.
+
+When a hop is discarded to make room, the audit log says so:
+
+```text
+INFO sts.audit evidence_discarded jti=… chain_hash=… delegator=agent client_id=frontend reason=newer_hops for_client=frontend
+```
+
+`client_id` held the hop, and `for_client` is whose request needed the room.
+`reason` is `newer_hops` (its holder was handed more than it may keep), `store_full`, or
+`client_quota` (a hop the client had signed to itself). Together with the
+`chain_linked` line from when the hop was made, it shows that there was a hop and
+that its evidence is gone; it does not replace the evidence. If these lines
+appear before bundles have been exported, export sooner or raise the limits. A
+restart loses everything and logs none of them.
 
 Two more things are worth keeping, because the verifier can check a bundle
 against what the service itself signed and neither can be recovered afterwards:

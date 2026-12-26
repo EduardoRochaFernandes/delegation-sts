@@ -60,6 +60,7 @@ before the next increment starts.
 | After publication — token-bound evidence, governance | 2026-12-23/24 | Three of eight weaknesses in a written assessment fixed, then two defects and the gaps within reach from a hands-on evaluation. [Review 0007](reviews/0007-after-publication.md) |
 | Phase 6 — sender-constrained tokens | 2026-12-24 | A 512-bit key accepted as a proof key, one key with many thumbprints, a reference check that let any proof in. All fixed. [Review 0008](reviews/0008-phase-6.md) |
 | An outside audit of 0.8.0 | 2026-12-26 | 50 findings. No forged chain passed; genuine ones could be unverifiable or be erased by others. [Review 0009](reviews/0009-outside-audit.md) |
+| The same auditor, on 0.9.0 | 2026-12-26 | The fixes confirmed. The last client of a chain could still erase its own hop, and three defences had no test. [Review 0009, addendum](reviews/0009-outside-audit.md) |
 
 **Every review ended with defects that had to be fixed before the next phase.**
 That is the process working, not failing. In each case the fix was re-verified
@@ -104,7 +105,8 @@ rule, build the fixture so that *only* that rule can make it pass.
 target for the registry's rules; 146 killed, 10 equivalent, none surviving.
 After Phase 6, with a sixth target for DPoP: 219. After
 [review 0009](reviews/0009-outside-audit.md), with four more for keys, client
-authentication, the token store and the HTTP surface: 334.
+authentication, the token store and the HTTP surface: 334, and 352 after its
+addendum.
 
 - **killed** — a test fails when the check is removed, and the harness names it.
   The protection is tested.
